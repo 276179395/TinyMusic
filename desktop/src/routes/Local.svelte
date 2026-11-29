@@ -47,13 +47,9 @@
 
   $effect(() => {
     void refresh();
-    const timer = window.setInterval(refresh, 10000);
     const localMusicChanged = () => void refresh();
     window.addEventListener(LOCAL_MUSIC_CHANGED_EVENT, localMusicChanged);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener(LOCAL_MUSIC_CHANGED_EVENT, localMusicChanged);
-    };
+    return () => window.removeEventListener(LOCAL_MUSIC_CHANGED_EVENT, localMusicChanged);
   });
 
   async function addMusic(directory: boolean) {

@@ -127,7 +127,9 @@
   }
 
   onMount(() => {
-    void initializeLocalFolders().catch((error) => showToast(String(error)));
+    void initializeLocalFolders()
+      .then(() => import('./lib/api').then(({ api }) => api.localMusicList()))
+      .catch((error) => showToast(String(error)));
     restoreVolume();
     void loadQualityCapabilities();
     if (audio) bindEqualizerAudio(audio);
