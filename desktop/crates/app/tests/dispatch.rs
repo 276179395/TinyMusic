@@ -24,6 +24,12 @@ async fn local_music_is_persisted_and_only_registered_files_are_playable() {
     assert_eq!(added.len(), 1);
     assert_eq!(added[0].title, "本地测试");
     assert_eq!(added[0].id, "本地测试/本地测试.flac");
+    let cached = app
+        .storage
+        .get_local_track_cache(&added[0].id)
+        .unwrap()
+        .expect("导入后应自动写入本地歌曲索引");
+    assert_eq!(cached.relative_path, format!("Local/{}", added[0].id));
     let managed = dir.join("dl").join("Local").join(&added[0].id);
     assert_eq!(std::fs::read(&managed).unwrap(), wave);
     local_music::create_folder(&app, "通勤").unwrap();
@@ -88,8 +94,90 @@ async fn local_music_is_persisted_and_only_registered_files_are_playable() {
     dispatch::dispatch(&app, "local_music_remove", json!({"id": track["id"]}), None, None)
         .await
         .unwrap();
+    assert!(app
+        .storage
+        .get_local_track_cache(track["id"].as_str().unwrap())
+        .unwrap()
+        .is_none());
+    assert!(local_music::library(&app).unwrap().is_empty());
     assert!(audio.is_file());
     assert!(dispatch::dispatch(&app, "player_open", args, None, None).await.is_err());
+}
+
+#[tokio::test]
+async fn missing_cached_local_file_reports_not_found_and_can_be_removed() {
+    let app = state("local-music-missing").await;
+    let audio = app.config_dir().join("会丢失.wav");
+    std::fs::write(&audio, b"audio").unwrap();
+    let track = local_music::add(&app, vec![audio.to_string_lossy().into_owned()])
+        .unwrap()
+        .remove(0);
+    let managed = std::path::PathBuf::from(app.settings_snapshot().music_dir)
+        .join("Local")
+        .join(&track.id);
+    std::fs::remove_file(&managed).unwrap();
+
+    assert_eq!(local_music::library(&app).unwrap().len(), 1);
+    let error = dispatch::dispatch(
+        &app,
+        "player_open",
+        json!({"track": &track, "quality": "standard", "allowLocal": false}),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.starts_with(local_music::MISSING_FILE_ERROR),
+        "缺失文件应返回可识别的未找到错误: {error}"
+    );
+
+    local_music::remove(&app, &track.id).unwrap();
+    assert!(app.storage.get_local_track_cache(&track.id).unwrap().is_none());
+    assert!(local_music::library(&app).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn existing_local_library_is_backfilled_into_cache_once() {
+    let app = state("local-music-backfill").await;
+    let local = std::path::PathBuf::from(app.settings_snapshot().music_dir).join("Local");
+    let first = local.join("旧歌曲");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::write(first.join("旧歌曲.flac"), b"flac").unwrap();
+
+    let items = serde_json::to_value(local_music::library(&app).unwrap()).unwrap();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["track"]["id"], "旧歌曲/旧歌曲.flac");
+    assert!(app
+        .storage
+        .get_local_track_cache("旧歌曲/旧歌曲.flac")
+        .unwrap()
+        .is_some());
+
+    let second = local.join("扫描后新增");
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(second.join("扫描后新增.flac"), b"flac").unwrap();
+    assert_eq!(local_music::library(&app).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn switching_music_library_rebuilds_local_cache() {
+    let app = state("local-music-switch").await;
+    let audio = app.config_dir().join("第一库.wav");
+    std::fs::write(&audio, b"audio").unwrap();
+    local_music::add(&app, vec![audio.to_string_lossy().into_owned()]).unwrap();
+    assert_eq!(local_music::library(&app).unwrap().len(), 1);
+
+    let next = app.config_dir().join("第二音乐库");
+    let song = next.join("Local").join("第二库");
+    std::fs::create_dir_all(&song).unwrap();
+    std::fs::write(song.join("第二库.flac"), b"flac").unwrap();
+    let mut settings = app.settings_snapshot();
+    settings.music_dir = next.to_string_lossy().into_owned();
+    tinymusic_app::settings_set(&app, settings).unwrap();
+    let items = serde_json::to_value(local_music::library(&app).unwrap()).unwrap();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["track"]["id"], "第二库/第二库.flac");
 }
 
 #[tokio::test]

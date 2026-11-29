@@ -1,4 +1,5 @@
 import { isCloudProvider } from './config.svelte';
+import { ask } from '@tauri-apps/plugin-dialog';
 import {
   nextIndexManual,
   nextIndexOnEnded,
@@ -10,6 +11,9 @@ import {
 import { api, formatLabel, qualityLabel, type AudioFormat, type LyricLine, type PlayerSource, type Quality, type QualityCapability, type Track, type TrackQualities } from './api';
 import { QUALITY_ORDER, qualityChoices } from './quality';
 import { t } from './i18n.svelte';
+
+export const LOCAL_MUSIC_CHANGED_EVENT = 'tinymusic:local-music-changed';
+const MISSING_LOCAL_FILE_ERROR = 'LOCAL_TRACK_FILE_MISSING:';
 
 /** 播放状态：播放按钮据此显示「播放 / 暂停 / 继续播放 / 加载中」 */
 export type PlayStatus = 'idle' | 'loading' | 'buffering' | 'playing' | 'paused' | 'ended' | 'error';
@@ -231,6 +235,43 @@ function setStatus(s: PlayStatus) {
 
 function sameTrack(a: Track | null, b: Track | null): boolean {
   return !!a && !!b && a.provider === b.provider && a.id === b.id;
+}
+
+function isMissingLocalFileError(error: unknown): boolean {
+  return String(error).includes(MISSING_LOCAL_FILE_ERROR);
+}
+
+const pendingMissingPrompts = new Set<string>();
+
+async function confirmRemoveMissingTrack(track: Track): Promise<boolean> {
+  const message = t('找不到「{title}」的音频文件，可能已被移动或删除。是否删除歌曲条目？', {
+    title: track.title,
+  });
+  const title = t('歌曲文件不存在');
+  try {
+    return await ask(message, { title, kind: 'warning' });
+  } catch {
+    return window.confirm(`${title}\n\n${message}`);
+  }
+}
+
+async function offerRemoveMissingTrack(track: Track) {
+  const key = `${track.provider}:${track.id}`;
+  if (pendingMissingPrompts.has(key)) return;
+  pendingMissingPrompts.add(key);
+  try {
+    if (!(await confirmRemoveMissingTrack(track))) return;
+    await api.localMusicRemove(track.id);
+    const index = player.queue.findIndex(
+      (item) => item.provider === track.provider && item.id === track.id
+    );
+    if (index >= 0) removeAt(index);
+    window.dispatchEvent(new Event(LOCAL_MUSIC_CHANGED_EVENT));
+  } catch (error) {
+    player.error = t('删除本地歌曲条目失败：{err}', { err: String(error) });
+  } finally {
+    pendingMissingPrompts.delete(key);
+  }
 }
 
 /** 上次播放位置：本地缓存，只用于「下次打开时恢复」，不会自动播放 */
@@ -551,7 +592,8 @@ async function startAt(i: number, fromSec = 0, force = false, retry = false) {
     const allowLocal = !retry;
     try {
       src = await api.playerOpen(track, player.quality, force, allowLocal);
-    } catch {
+    } catch (error) {
+      if (isMissingLocalFileError(error)) throw error;
       // 直链可能是缓存里的过期地址，强制刷新一次
       src = await api.playerOpen(track, player.quality, true, allowLocal);
     }
@@ -573,11 +615,18 @@ async function startAt(i: number, fromSec = 0, force = false, retry = false) {
     if (token !== playToken) return;
     pendingSeek = null;
     const msg = String(e);
-    player.error = msg.includes('unavailable')
-      ? t('这首曲目在各音质档位都没取到完整音频')
-      : msg;
+    const missingLocal = track.provider === 'local' && isMissingLocalFileError(msg);
+    player.error = missingLocal
+      ? t('本地歌曲文件不存在：{title}', { title: track.title })
+      : msg.includes('unavailable')
+        ? t('这首曲目在各音质档位都没取到完整音频')
+        : msg;
     setStatus('error');
-    markUnavailable(track);
+    if (missingLocal) {
+      void offerRemoveMissingTrack(track);
+    } else {
+      markUnavailable(track);
+    }
   }
 }
 

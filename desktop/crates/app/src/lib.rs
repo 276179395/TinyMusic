@@ -1198,6 +1198,7 @@ async fn download_cloud_track(
             let location = path.to_string_lossy().into_owned();
             let bytes = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
             let _ = state.storage.insert_download(task_id, track, quality, &location, bytes, "done");
+            let _ = local_music::remember_download(state, &path);
             (location, parts)
         }
         Err(error) => {

@@ -288,6 +288,7 @@ mod tests {
         app.storage.insert_download(
             "download", &track, crate::Quality::Lossless, download.to_str().unwrap(), 16, "done",
         ).unwrap();
+        crate::local_music::remember_download(&app, &download).unwrap();
         let items = serde_json::to_value(crate::local_music::library(&app).unwrap()).unwrap();
         assert_eq!(items.as_array().unwrap().len(), 1);
         assert_eq!(items[0]["source"], "download");

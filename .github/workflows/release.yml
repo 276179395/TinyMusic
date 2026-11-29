@@ -54,11 +54,10 @@ jobs:
       - name: 安装前端依赖
         run: cd desktop && pnpm install --no-frozen-lockfile
 
-      - name: 配置更新签名
-        working-directory: desktop
+      - name: 检查更新签名
         env:
-          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-        run: node -e "require('node:fs').writeFileSync('tauri-release-config.json', JSON.stringify({bundle:{createUpdaterArtifacts:process.env.HAS_UPDATER_KEY === 'true'}}))"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: node -e "if (!process.env.TAURI_SIGNING_PRIVATE_KEY) { console.error('缺少 TAURI_SIGNING_PRIVATE_KEY，发布包将无法自动更新'); process.exit(1); }"
 
       - name: 构建并发布
         uses: tauri-apps/tauri-action@v0
@@ -75,7 +74,7 @@ jobs:
           tagName: v__VERSION__
           releaseName: 'TinyMusic v__VERSION__'
           releaseBody: |
-            跨平台音乐客户端（Tauri + Svelte）。官网与下载页：https://redcarl.github.io/TinyMusic/
+            跨平台音乐客户端（Tauri + Svelte）。发布页：https://github.com/276179395/TinyMusic/releases
 
             - Windows：`TinyMusic_<版本>_x64-setup.exe`，或用 `.msi`
             - `.sig` 与 `latest.json` 是应用内自动更新用的，不需要手动下载
@@ -83,4 +82,5 @@ jobs:
             Windows 安装包未做代码签名。
           releaseDraft: false
           prerelease: false
-          args: --config tauri-release-config.json ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
+          includeUpdaterJson: true
+          args: ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}

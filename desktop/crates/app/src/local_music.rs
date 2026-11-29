@@ -2,6 +2,7 @@ use super::*;
 use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 use std::path::Component;
+use tinymusic_core::storage::LocalTrackRow;
 
 pub const PROVIDER: &str = "local";
 const FAVORITES: &str = "喜欢";
@@ -9,6 +10,8 @@ const LOCAL: &str = "Local";
 const LINK: &str = "track.json";
 const HIDDEN: &str = ".tinymusic-hidden";
 const MIGRATION: &str = "music-directory-v1";
+const CACHE: &str = "local-track-cache-v1";
+pub const MISSING_FILE_ERROR: &str = "LOCAL_TRACK_FILE_MISSING:";
 
 #[derive(Serialize)]
 pub struct Item {
@@ -148,6 +151,114 @@ fn audio_path(local: &Path, id: &str) -> Option<PathBuf> {
         .then_some(audio)
 }
 
+fn cache_row(id: &str, source: &str) -> Option<LocalTrackRow> {
+    let (song, _) = relative(id)?;
+    Some(LocalTrackRow {
+        id: id.to_owned(),
+        title: song.to_owned(),
+        relative_path: format!("{LOCAL}/{id}"),
+        source: source.to_owned(),
+    })
+}
+
+fn remember_track(state: &AppState, id: &str, source: &str) -> Result<(), String> {
+    let row = cache_row(id, source).ok_or("无效的本地歌曲路径")?;
+    state
+        .storage
+        .upsert_local_track_cache(&row)
+        .map_err(|err| err.to_string())
+}
+
+fn cached_audio_path(root: &Path, row: &LocalTrackRow) -> Option<PathBuf> {
+    let id = row.relative_path.strip_prefix(&format!("{LOCAL}/"))?;
+    if id != row.id {
+        return None;
+    }
+    audio_path(&root.join(LOCAL), id)
+}
+
+fn missing_file(id: &str) -> String {
+    format!("{MISSING_FILE_ERROR}{id}")
+}
+
+fn scanned_library(state: &AppState) -> Result<Vec<LocalTrackRow>, String> {
+    let local = root(state).join(LOCAL);
+    if !real_dir(&local) {
+        return Ok(Vec::new());
+    }
+    let downloads: std::collections::HashSet<_> = state
+        .storage
+        .list_downloads()
+        .map_err(|err| err.to_string())?
+        .into_iter()
+        .filter(|row| row.status == "done")
+        .filter_map(|row| {
+            managed_id(
+                &local,
+                &PathBuf::from(resolve_download(state, &row.path))
+                    .canonicalize()
+                    .ok()?,
+            )
+        })
+        .collect();
+    let mut rows = Vec::new();
+    for dir in children(&local)? {
+        if !real_dir(&dir) || dir.join(HIDDEN).exists() {
+            continue;
+        }
+        let Some(song) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let mut files = children(&dir)?;
+        files.sort();
+        for file in files {
+            let Some(filename) = file.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let id = format!("{song}/{filename}");
+            if relative(&id).is_some() && real_file(&file) {
+                let source = if downloads.contains(&id) {
+                    "download"
+                } else {
+                    "imported"
+                };
+                if let Some(row) = cache_row(&id, source) {
+                    rows.push(row);
+                }
+                break;
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.title.cmp(&b.title));
+    Ok(rows)
+}
+
+fn ensure_cache(state: &AppState) -> Result<(), String> {
+    let signature = root(state).to_string_lossy().into_owned();
+    let cached_signature = state.storage.meta_get(CACHE);
+    if cached_signature.as_deref() == Some(signature.as_str()) {
+        return Ok(());
+    }
+    let rows = scanned_library(state)?;
+    if cached_signature.is_some() {
+        state
+            .storage
+            .replace_local_track_cache(&rows)
+            .map_err(|err| err.to_string())?;
+    } else {
+        for row in rows {
+            state
+                .storage
+                .upsert_local_track_cache(&row)
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    state
+        .storage
+        .meta_set(CACHE, &signature)
+        .map_err(|err| err.to_string())
+}
+
 pub(super) fn resolve_download(state: &AppState, stored: &str) -> String {
     if stored.is_empty() || stored.starts_with("s3://") || Path::new(stored).is_file() {
         return stored.to_owned();
@@ -178,6 +289,7 @@ fn import_key(local: &Path, source: &Path) -> String {
 
 fn managed_id(local: &Path, source: &Path) -> Option<String> {
     let local = local.canonicalize().ok()?;
+    let source = source.canonicalize().ok()?;
     let relative_path = source.strip_prefix(&local).ok()?;
     let mut parts = relative_path.iter();
     let id = format!("{}/{}", parts.next()?.to_str()?, parts.next()?.to_str()?);
@@ -207,6 +319,7 @@ fn copy_song(
         if real_file(&marker) {
             std::fs::remove_file(marker).map_err(io_error)?;
         }
+        remember_track(state, &id, "imported")?;
         return Ok(id);
     }
     let key = import_key(local, &source);
@@ -218,6 +331,7 @@ fn copy_song(
                 if real_file(&marker) {
                     std::fs::remove_file(marker).map_err(io_error)?;
                 }
+                remember_track(state, &id, "imported")?;
                 return Ok(id);
             }
         }
@@ -256,6 +370,7 @@ fn copy_song(
         .storage
         .meta_set(&key, &id)
         .map_err(|err| err.to_string())?;
+    remember_track(state, &id, "imported")?;
     Ok(id)
 }
 
@@ -314,53 +429,33 @@ fn song_track(id: String) -> Track {
 }
 
 pub fn library(state: &AppState) -> Result<Vec<Item>, String> {
-    let local = root(state).join(LOCAL);
-    if !real_dir(&local) {
-        return Ok(Vec::new());
-    }
-    let downloads: std::collections::HashSet<_> = state
-        .storage
-        .list_downloads()
-        .map_err(|err| err.to_string())?
-        .into_iter()
-        .filter(|row| row.status == "done")
-        .filter_map(|row| {
-            managed_id(
-                &local,
-                &PathBuf::from(resolve_download(state, &row.path))
-                    .canonicalize()
-                    .ok()?,
-            )
-        })
-        .collect();
+    ensure_cache(state)?;
     let mut items = Vec::new();
-    for dir in children(&local)? {
-        if !real_dir(&dir) || dir.join(HIDDEN).exists() {
-            continue;
-        }
-        let Some(song) = dir.file_name().and_then(|name| name.to_str()) else {
+    for row in state
+        .storage
+        .list_local_track_cache()
+        .map_err(|err| err.to_string())?
+    {
+        let Some(id) = row.relative_path.strip_prefix(&format!("{LOCAL}/")) else {
             continue;
         };
-        let mut files = children(&dir)?;
-        files.sort();
-        for file in files {
-            let Some(filename) = file.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let id = format!("{song}/{filename}");
-            if relative(&id).is_some() && real_file(&file) {
-                let source = if downloads.contains(&id) {
-                    "download"
-                } else {
-                    "imported"
-                };
-                items.push(Item {
-                    track: song_track(id),
-                    source,
-                });
-                break;
-            }
+        if id != row.id || relative(id).is_none() {
+            continue;
         }
+        let source = if row.source == "download" {
+            "download"
+        } else {
+            "imported"
+        };
+        items.push(Item {
+            track: Track {
+                provider: PROVIDER.into(),
+                id: row.id,
+                title: row.title,
+                ..Track::default()
+            },
+            source,
+        });
     }
     items.sort_by(|a, b| a.track.title.cmp(&b.track.title));
     Ok(items)
@@ -368,20 +463,37 @@ pub fn library(state: &AppState) -> Result<Vec<Item>, String> {
 
 pub fn remove(state: &AppState, id: &str) -> Result<(), String> {
     let _guard = state.music_lock.lock().unwrap();
-    let path = audio_path(&root(state).join(LOCAL), id).ok_or("本地歌曲不存在")?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path.with_file_name(HIDDEN))
-        .map_err(io_error)?;
+    let (song, _) = relative(id).ok_or("无效的本地歌曲路径")?;
+    state
+        .storage
+        .remove_local_track_cache(id)
+        .map_err(|err| err.to_string())?;
+    let dir = root(state).join(LOCAL).join(song);
+    if real_dir(&dir) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(HIDDEN))
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
     Ok(())
 }
 
 pub(super) fn path(state: &AppState, id: &str) -> Result<PathBuf, String> {
-    let local = root(state).join(LOCAL);
-    if let Some(path) = audio_path(&local, id) {
-        return Ok(path);
+    ensure_cache(state)?;
+    let music_root = root(state);
+    if let Some(row) = state
+        .storage
+        .get_local_track_cache(id)
+        .map_err(|err| err.to_string())?
+    {
+        return cached_audio_path(&music_root, &row).ok_or_else(|| missing_file(id));
     }
+    let local = music_root.join(LOCAL);
     // 恢复旧版本播放队列时，经过迁移映射读取已入库的副本。
     if state
         .storage
@@ -390,14 +502,22 @@ pub(super) fn path(state: &AppState, id: &str) -> Result<PathBuf, String> {
     {
         if let Ok(source) = Path::new(id).canonicalize() {
             if let Some(mapped) = state.storage.meta_get(&import_key(&local, &source)) {
-                return audio_path(&local, &mapped).ok_or_else(|| "找不到已入库的本地歌曲".into());
+                return audio_path(&local, &mapped).ok_or_else(|| missing_file(id));
             }
             if real_file(&source) {
                 return Ok(source);
             }
         }
     }
-    Err(format!("找不到本地音频文件：{id}"))
+    Err(missing_file(id))
+}
+
+pub(super) fn remember_download(state: &AppState, path: &Path) -> Result<(), String> {
+    let local = root(state).join(LOCAL);
+    if let Some(id) = managed_id(&local, path) {
+        remember_track(state, &id, "download")?;
+    }
+    Ok(())
 }
 
 fn folder_path(root: &Path, id: &str) -> Result<PathBuf, String> {

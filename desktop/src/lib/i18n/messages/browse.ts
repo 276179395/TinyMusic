@@ -22,6 +22,11 @@ export const browse: Record<string, string> = {
   '添加本机上的音频文件以开始播放': 'Add audio files from this device to start playing',
   '从本地音乐移除 {title}': 'Remove {title} from local music',
   '本地文件可能已移动或格式不受支持': 'The local file may have moved or its format may be unsupported',
+  '歌曲文件不存在': 'Track file not found',
+  '本地歌曲文件不存在：{title}': 'The local file for {title} was not found',
+  '找不到「{title}」的音频文件，可能已被移动或删除。是否删除歌曲条目？':
+    'The audio file for “{title}” could not be found. It may have been moved or deleted. Remove this track entry?',
+  '删除本地歌曲条目失败：{err}': 'Could not remove the local track entry: {err}',
   // ---- 搜索 ----
   '搜索歌曲、艺人、专辑…': 'Search songs, artists and albums…',
   '搜索中…': 'Searching…',

@@ -6,7 +6,7 @@
   import { api, type LocalMusicItem, type Track } from '../lib/api';
   import { icons, ICON_SIZE } from '../lib/icons';
   import { t } from '../lib/i18n.svelte';
-  import { player, playTrack, removeAt } from '../lib/player.svelte';
+  import { LOCAL_MUSIC_CHANGED_EVENT, player, playTrack, removeAt } from '../lib/player.svelte';
   import { openTrackMenu } from '../lib/trackMenu.svelte';
   import { openMenuAt } from '../lib/contextmenu.svelte';
   import { FAVORITES_FOLDER, initializeLocalFolders, localFolders, localTrackKey, refreshLocalFolders, setLocalFolderTrack } from '../lib/localFolders.svelte';
@@ -47,8 +47,13 @@
 
   $effect(() => {
     void refresh();
-    const timer = window.setInterval(refresh, 1000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(refresh, 10000);
+    const localMusicChanged = () => void refresh();
+    window.addEventListener(LOCAL_MUSIC_CHANGED_EVENT, localMusicChanged);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener(LOCAL_MUSIC_CHANGED_EVENT, localMusicChanged);
+    };
   });
 
   async function addMusic(directory: boolean) {
@@ -65,6 +70,7 @@
       if (selection) {
         const added = await api.localMusicAdd(Array.isArray(selection) ? selection : [selection]);
         if (!added.length) error = t('所选文件夹中没有支持的音频文件');
+        await refreshLocalFolders();
         await refresh();
       }
     } catch (err) {

@@ -1,6 +1,6 @@
 //! SQLite 持久层（rusqlite bundled）。
 //!
-//! 只存三类东西：曲目元数据、下载记录、收藏。搜索/详情/取链走内存 TTL 缓存。
+//! 只存几类东西：曲目元数据、下载记录、收藏、本地歌曲索引。搜索/详情/取链走内存 TTL 缓存。
 
 use crate::error::Result;
 use crate::model::{PlaylistRef, Quality, Session, Track};
@@ -53,6 +53,15 @@ pub struct FailedDownload {
     pub created_at: i64,
 }
 
+/// 本地歌曲索引：`relative_path` 相对音乐库根目录，复制/移动音乐库后仍然有效。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalTrackRow {
+    pub id: String,
+    pub title: String,
+    pub relative_path: String,
+    pub source: String,
+}
+
 const SCHEMA: &str = r#"
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS tracks (
@@ -92,6 +101,12 @@ CREATE TABLE IF NOT EXISTS app_meta (
 );
 CREATE TABLE IF NOT EXISTS local_music (
   path TEXT PRIMARY KEY NOT NULL
+);
+CREATE TABLE IF NOT EXISTS local_track_cache (
+  id TEXT PRIMARY KEY NOT NULL,
+  title TEXT NOT NULL,
+  relative_path TEXT NOT NULL UNIQUE,
+  source TEXT NOT NULL DEFAULT 'imported'
 );
 "#;
 
@@ -158,6 +173,80 @@ impl Storage {
             [path],
             |row| row.get(0),
         )?)
+    }
+
+    pub fn list_local_track_cache(&self) -> Result<Vec<LocalTrackRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id,title,relative_path,source
+             FROM local_track_cache ORDER BY title COLLATE NOCASE, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LocalTrackRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                relative_path: row.get(2)?,
+                source: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_local_track_cache(&self, id: &str) -> Result<Option<LocalTrackRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id,title,relative_path,source
+             FROM local_track_cache WHERE id=?1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(LocalTrackRow {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            relative_path: row.get(2)?,
+            source: row.get(3)?,
+        }))
+    }
+
+    pub fn upsert_local_track_cache(&self, row: &LocalTrackRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO local_track_cache (id,title,relative_path,source)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET
+               title=excluded.title,
+               relative_path=excluded.relative_path,
+               source=CASE
+                 WHEN local_track_cache.source='download' AND excluded.source='imported'
+                 THEN local_track_cache.source
+                 ELSE excluded.source
+               END",
+            params![row.id, row.title, row.relative_path, row.source],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_local_track_cache(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM local_track_cache WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn replace_local_track_cache(&self, rows: &[LocalTrackRow]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM local_track_cache", [])?;
+        for row in rows {
+            tx.execute(
+                "INSERT INTO local_track_cache (id,title,relative_path,source)
+                 VALUES (?1,?2,?3,?4)",
+                params![row.id, row.title, row.relative_path, row.source],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -778,6 +867,29 @@ mod tests {
         s.remove_favorite("kuwo", "123").unwrap();
         assert!(!s.is_favorite("kuwo", "123").unwrap());
         assert!(s.list_favorites().unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_track_cache_roundtrip_and_keeps_downloaded_source() {
+        let s = Storage::open_in_memory().unwrap();
+        let mut row = LocalTrackRow {
+            id: "测试/测试.flac".into(),
+            title: "测试".into(),
+            relative_path: "Local/测试/测试.flac".into(),
+            source: "download".into(),
+        };
+        s.upsert_local_track_cache(&row).unwrap();
+        assert_eq!(s.get_local_track_cache(&row.id).unwrap(), Some(row.clone()));
+
+        row.source = "imported".into();
+        s.upsert_local_track_cache(&row).unwrap();
+        assert_eq!(
+            s.get_local_track_cache(&row.id).unwrap().unwrap().source,
+            "download"
+        );
+
+        s.remove_local_track_cache(&row.id).unwrap();
+        assert!(s.get_local_track_cache(&row.id).unwrap().is_none());
     }
 
     #[test]
