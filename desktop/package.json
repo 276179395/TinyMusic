@@ -1,7 +1,7 @@
 {
   "name": "@tinymusic/desktop",
   "private": true,
-  "version": "0.8.3",
+  "version": "0.8.4",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,8 +15,6 @@
     "@hugeicons/svelte": "^1.1.5",
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2.8.4",
-    "@tauri-apps/plugin-process": "^2.4.0",
-    "@tauri-apps/plugin-updater": "^2.14.1",
     "morphicons": "^2.0.2"
   },
   "devDependencies": {

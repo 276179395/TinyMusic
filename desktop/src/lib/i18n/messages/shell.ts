@@ -11,7 +11,7 @@ export const shell: Record<string, string> = {
   '已登录': 'Signed in',
   '网易云已登录': 'NetEase signed in',
   '未登录': 'Not signed in',
-  '有新版本 {version}，点进来更新': 'Version {version} is available. Open Settings to update',
+  '有新版本 {version}，点进来查看下载方式': 'Version {version} is available. Open Settings for the download link',
   '窗口控制': 'Window controls',
   '最小化': 'Minimize',
   '向下还原': 'Restore down',
@@ -69,8 +69,6 @@ export const shell: Record<string, string> = {
   '发现新版本 {version}': 'Version {version} is available',
   '已经是最新版本': "You're up to date",
   '检查失败：{err}': 'Check failed: {err}',
-  '安装完成，正在重启…': 'Installed. Restarting…',
-  '更新失败：{err}': 'Update failed: {err}',
   '选择下载目录': 'Choose download folder',
   '跟随系统': 'System',
   '浅色': 'Light',
@@ -122,9 +120,9 @@ export const shell: Record<string, string> = {
   '当前版本': 'Version',
   '可更新到 v{version}': 'Update to v{version}',
   '软件更新': 'Software update',
-  '发现新版本 v{version}，装完会自动重启': 'Version {version} is available. The app restarts after installing',
-  '下载并安装': 'Download and install',
+  '发现新版本 v{version}，请到 GitHub Release 下载安装包重新安装': 'Version {version} is available. Download the installer from GitHub Releases and reinstall',
+  '前往 GitHub 下载': 'Open GitHub download',
   '检查中…': 'Checking…',
   '检查更新': 'Check for updates',
-  '正在下载更新…': 'Downloading update…'
+  '打开下载页失败：{err}': 'Could not open the download page: {err}'
 };

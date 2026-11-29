@@ -21,9 +21,8 @@ zip = { version = "9.3", default-features = false, features = ["deflate-flate2-z
 tinymusic-core = { path = "../crates/core" }
 tinymusic-app = { path = "../crates/app" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
 tauri-plugin-dialog = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

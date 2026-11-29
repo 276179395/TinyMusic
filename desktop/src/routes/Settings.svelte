@@ -13,12 +13,9 @@
   } from '../lib/theme.svelte';
   import { glass, setGlassEnabled } from '../lib/glass.svelte';
   import { getVersion } from '@tauri-apps/api/app';
-  import { check } from '@tauri-apps/plugin-updater';
-  import ProgressBar from '../components/ProgressBar.svelte';
-  import { relaunch } from '@tauri-apps/plugin-process';
   import { ask, open as openDialog } from '@tauri-apps/plugin-dialog';
   import { slide } from 'svelte/transition';
-  import { pendingUpdate, setPendingUpdate, updateState } from '../lib/update.svelte';
+  import { checkForUpdates, openReleasePage, updateState } from '../lib/update.svelte';
   import {
     EQ_PRESETS,
     currentPresetName,
@@ -38,10 +35,6 @@
   let updMsg = $state('');
   let updErr = $state('');
   let updBusy = $state(false);
-  let progress = $state(0);
-
-  /** 后台检查已经找到新版时这里直接拿得到句柄，不用再点一次「检查更新」 */
-  const pending = $derived(updateState.version ? pendingUpdate() : null);
 
   $effect(() => {
     getVersion().then((v) => (appVersion = v)).catch(() => {});
@@ -52,10 +45,9 @@
     updErr = '';
     updMsg = '';
     try {
-      const u = await check();
-      setPendingUpdate(u ?? null);
-      updMsg = u
-        ? t('发现新版本 {version}', { version: u.version })
+      const version = await checkForUpdates();
+      updMsg = version
+        ? t('发现新版本 {version}', { version })
         : t('已经是最新版本');
     } catch (e) {
       updErr = t('检查失败：{err}', { err: String(e) });
@@ -64,30 +56,12 @@
     }
   }
 
-  async function doUpdate() {
-    const u = pending;
-    if (!u) return;
-    updBusy = true;
+  async function openDownloadPage() {
     updErr = '';
-    progress = 0;
-    let total = 0;
-    let got = 0;
     try {
-      await u.downloadAndInstall((ev) => {
-        if (ev.event === 'Started') {
-          total = ev.data.contentLength ?? 0;
-        } else if (ev.event === 'Progress') {
-          got += ev.data.chunkLength;
-          progress = total > 0 ? Math.round((got / total) * 100) : 0;
-        } else if (ev.event === 'Finished') {
-          progress = 100;
-        }
-      });
-      updMsg = t('安装完成，正在重启…');
-      await relaunch();
+      await openReleasePage();
     } catch (e) {
-      updErr = t('更新失败：{err}', { err: String(e) });
-      updBusy = false;
+      updErr = t('打开下载页失败：{err}', { err: String(e) });
     }
   }
 
@@ -777,37 +751,32 @@
       <div class="st-row">
         <div class="st-label">{t('当前版本')}</div>
         <span class="st-value">v{appVersion || '—'}</span>
-        {#if pending}
-          <span class="st-value new">{t('可更新到 v{version}', { version: pending.version })}</span>
+        {#if updateState.version}
+          <span class="st-value new">{t('可更新到 v{version}', { version: updateState.version })}</span>
         {/if}
       </div>
       <div class="st-row">
         <div class="st-label">
           {t('软件更新')}
-          {#if pending}
+          {#if updateState.version}
             <span class="st-desc">
-              {t('发现新版本 v{version}，装完会自动重启', { version: pending.version })}
+              {t('发现新版本 v{version}，请到 GitHub Release 下载安装包重新安装', { version: updateState.version })}
             </span>
           {:else if updMsg}
             <span class="st-desc">{updMsg}</span>
           {/if}
         </div>
         <div class="st-control">
-          {#if pending}
-            <button class="st-btn primary" onclick={doUpdate} disabled={updBusy}>
-              {t('下载并安装')}
+          {#if updateState.version}
+            <button class="st-btn primary" onclick={openDownloadPage}>
+              {t('前往 GitHub 下载')}
             </button>
           {/if}
           <button class="st-btn" onclick={checkUpdate} disabled={updBusy}>
-            {updBusy && !pending ? t('检查中…') : t('检查更新')}
+            {updBusy ? t('检查中…') : t('检查更新')}
           </button>
         </div>
       </div>
-      {#if updBusy && pending}
-        <div class="st-status">
-          <ProgressBar value={progress / 100} label={t('正在下载更新…')} />
-        </div>
-      {/if}
       {#if updErr}<ErrorNotice text={updErr} compact />{/if}
     </div>
   </section>

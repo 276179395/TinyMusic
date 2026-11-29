@@ -460,7 +460,7 @@
           {#if n.name === 'settings' && updateState.version}
             <span
               class="nav-dot"
-              title={t('有新版本 {version}，点进来更新', { version: updateState.version })}
+              title={t('有新版本 {version}，点进来查看下载方式', { version: updateState.version })}
             ></span>
           {/if}
         </button>
