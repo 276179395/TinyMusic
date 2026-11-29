@@ -3915,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "tinymusic"
-version = "0.9.0"
+version = "0.8.5"
 dependencies = [
  "base64 0.22.1",
  "reqwest 0.12.28",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "tinymusic-app"
-version = "0.9.0"
+version = "0.8.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -3945,7 +3945,7 @@ dependencies = [
 
 [[package]]
 name = "tinymusic-core"
-version = "0.9.0"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "getrandom 0.4.3",
@@ -3965,7 +3965,7 @@ dependencies = [
 
 [[package]]
 name = "tinymusic-server"
-version = "0.9.0"
+version = "0.8.5"
 dependencies = [
  "axum",
  "serde",
