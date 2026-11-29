@@ -5,7 +5,7 @@
 import type { ProgressCallback } from './transport';
 import { invoke, invokeTask, shellInvoke } from './transport';
 import type { LocalFolder, LocalMusicItem } from './types';
-import type { Availability, Quality, Track, AudioFormat, QualityCapability, TrackQualities, TrackDetail, PlayerSource, DownloadRow, S3IntegrityIssue, S3IntegrityReport, S3FixProgress, FailedPartName, FailedPart, FailedDownload, Settings, S3PlaylistInfo, S3TrackRow, Progress } from './types';
+import type { Availability, Quality, Track, AudioFormat, QualityCapability, TrackQualities, TrackDetail, PlayerSource, PlaybackPrefetchStatus, DownloadRow, S3IntegrityIssue, S3IntegrityReport, S3FixProgress, FailedPartName, FailedPart, FailedDownload, Settings, S3PlaylistInfo, S3TrackRow, Progress } from './types';
 
 type ThemePackSource = { config: unknown; css: string; images: Record<string, string> };
 
@@ -35,6 +35,10 @@ export const api = {
 
   playerOpen: (track: Track, quality: Quality, forceRefresh = false, allowLocal = true) =>
     invoke<PlayerSource>('player_open', { track, quality, forceRefresh, allowLocal }),
+  playerPrefetch: (track: Track) =>
+    invoke<PlaybackPrefetchStatus>('player_prefetch', { track }),
+  playerPrefetchStatus: (track: Track) =>
+    invoke<PlaybackPrefetchStatus | null>('player_prefetch_status', { track }),
 
   localMusicList: () => invoke<LocalMusicItem[]>('local_music_list'),
   localMusicInputDir: () => shellInvoke<string>('local_music_input_dir'),

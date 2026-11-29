@@ -27,6 +27,12 @@ export const browse: Record<string, string> = {
   '找不到「{title}」的音频文件，可能已被移动或删除。是否删除歌曲条目？':
     'The audio file for “{title}” could not be found. It may have been moved or deleted. Remove this track entry?',
   '删除本地歌曲条目失败：{err}': 'Could not remove the local track entry: {err}',
+  '播放停滞，已尝试重新取流。可以点击重试。':
+    'Playback stalled after retrying the stream. Click to try again.',
+  '预读发现文件实际音频只有约 {seconds} 秒，播放到实际结尾后会切歌。':
+    'Pre-read found only about {seconds} seconds of real audio. The next track will start at the actual end.',
+  '文件预读在 {percent}% 处失败；播放到该位置若卡住会自动切歌，源文件不会删除。':
+    'Pre-read failed at {percent}%. If playback stalls there, the next track will start; the source file is kept.',
   // ---- 搜索 ----
   '搜索歌曲、艺人、专辑…': 'Search songs, artists and albums…',
   '搜索中…': 'Searching…',

@@ -101,6 +101,26 @@ pub async fn dispatch(
             playback_cache::clear(state, args.cache_dir.as_deref()).await?;
             Ok(Value::Null)
         }
+        "player_prefetch" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct A {
+                track: Track,
+            }
+            let args: A = serde_json::from_value(args).map_err(|e| format!("参数错误: {e}"))?;
+            serde_json::to_value(playback_prefetch::start(state, args.track).await?)
+                .map_err(|e| e.to_string())
+        }
+        "player_prefetch_status" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct A {
+                track: Track,
+            }
+            let args: A = serde_json::from_value(args).map_err(|e| format!("参数错误: {e}"))?;
+            serde_json::to_value(playback_prefetch::status(state, &args.track))
+                .map_err(|e| e.to_string())
+        }
         "resolve" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]

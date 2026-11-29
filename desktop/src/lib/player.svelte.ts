@@ -8,9 +8,10 @@ import {
   queueInsertAfterCurrent,
 } from '@tinymusic/shared/player/queue';
 
-import { api, formatLabel, qualityLabel, type AudioFormat, type LyricLine, type PlayerSource, type Quality, type QualityCapability, type Track, type TrackQualities } from './api';
+import { api, formatLabel, qualityLabel, type AudioFormat, type LyricLine, type PlaybackPrefetchStatus, type PlayerSource, type Quality, type QualityCapability, type Track, type TrackQualities } from './api';
 import { QUALITY_ORDER, qualityChoices } from './quality';
 import { t } from './i18n.svelte';
+import { showToast } from './toast.svelte';
 
 export const LOCAL_MUSIC_CHANGED_EVENT = 'tinymusic:local-music-changed';
 const MISSING_LOCAL_FILE_ERROR = 'LOCAL_TRACK_FILE_MISSING:';
@@ -86,6 +87,7 @@ export const player = $state({
   qualities: null as TrackQualities | null,
   qualitiesLoading: false,
   error: '' as string,
+  prefetch: null as PlaybackPrefetchStatus | null,
   /** 随机播放（和循环相互独立，和 Apple Music 一致） */
   shuffle: readShuffle(),
   /** 循环方式 */
@@ -138,6 +140,13 @@ function applySource(src: PlayerSource) {
 }
 
 let requestedCacheSource = '';
+let prefetchRun = 0;
+let reportedPrefetch = '';
+
+function queuePlaybackCache(track: Track) {
+  requestedCacheSource = player.src;
+  void api.playbackCacheQueue(track).catch(() => {});
+}
 
 export function maybeCachePlayback(audio: HTMLAudioElement) {
   const track = player.current;
@@ -149,8 +158,80 @@ export function maybeCachePlayback(audio: HTMLAudioElement) {
     playedSeconds += audio.played.end(i) - audio.played.start(i);
   }
   if (playedSeconds < audio.duration / 3) return;
-  requestedCacheSource = player.src;
-  void api.playbackCacheQueue(track).catch(() => {});
+  queuePlaybackCache(track);
+}
+
+async function watchPrefetch(track: Track, token: number, run: number) {
+  let status: PlaybackPrefetchStatus;
+  try {
+    status = await api.playerPrefetch(track);
+  } catch {
+    return;
+  }
+  for (let attempt = 0; attempt < 180; attempt++) {
+    if (token !== playToken || run !== prefetchRun || !sameTrack(player.current, track)) return;
+    player.prefetch = status;
+    if (status.state === 'done') {
+      const declared = status.declared_duration_sec;
+      const effective = status.effective_duration_sec;
+      if (
+        declared !== null &&
+        effective !== null &&
+        effective >= 5 &&
+        declared - effective > 2
+      ) {
+        const key = `${track.provider}:${track.id}`;
+        if (reportedPrefetch !== key) {
+          reportedPrefetch = key;
+          showToast(
+            t('预读发现文件实际音频只有约 {seconds} 秒，播放到实际结尾后会切歌。', {
+              seconds: Math.round(effective),
+            }),
+            5000
+          );
+        }
+        if (player.duration > effective) player.duration = effective;
+      }
+      return;
+    }
+    if (status.state === 'failed') {
+      const percent =
+        status.total_bytes > 0
+          ? Math.min(100, Math.round((status.read_bytes / status.total_bytes) * 100))
+          : 0;
+      showToast(
+        t('文件预读在 {percent}% 处失败；播放到该位置若卡住会自动切歌，源文件不会删除。', {
+          percent,
+        }),
+        5000
+      );
+      return;
+    }
+    if (status.state !== 'reading') return;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    if (token !== playToken || run !== prefetchRun || !sameTrack(player.current, track)) return;
+    try {
+      const next = await api.playerPrefetchStatus(track);
+      if (!next) return;
+      status = next;
+    } catch {
+      return;
+    }
+  }
+}
+
+function schedulePrefetch(track: Track, token: number, via: string, run: number) {
+  setTimeout(() => {
+    if (token !== playToken || run !== prefetchRun || !sameTrack(player.current, track)) return;
+    if (track.provider === 'local' || via === 'local' || via === 'cache') {
+      void watchPrefetch(track, token, run);
+    } else if (
+      isCloudProvider(via) &&
+      (player.status === 'playing' || player.status === 'buffering')
+    ) {
+      queuePlaybackCache(track);
+    }
+  }, 2000);
 }
 
 /**
@@ -581,6 +662,8 @@ async function startAt(i: number, fromSec = 0, force = false, retry = false) {
   player.actualFormat = null;
   player.degraded = false;
   player.qualities = null;
+  player.prefetch = null;
+  const prefetchRunAtStart = ++prefetchRun;
   setStatus('loading');
   persistPlayback(true);
   void loadLyrics(track);
@@ -599,6 +682,7 @@ async function startAt(i: number, fromSec = 0, force = false, retry = false) {
     }
     if (token !== playToken) return; // 已经被更新的点击顶替
     applySource(src);
+    schedulePrefetch(track, token, src.via, prefetchRunAtStart);
     void refreshTrackCover(track, src.via === 'local' || src.via === 'cache');
     pendingSeek = resume ? fromSec : null;
     listener?.('load');
@@ -793,6 +877,7 @@ export function removeAt(i: number) {
 
 export function clearQueue() {
   playToken++;
+  prefetchRun++;
   listener?.('pause');
   player.queue = [];
   player.index = -1;
@@ -801,6 +886,7 @@ export function clearQueue() {
   player.progress = 0;
   player.duration = 0;
   player.error = '';
+  player.prefetch = null;
   player.lyrics = [];
   player.queueOpen = false;
   player.volumeOpen = false;

@@ -129,6 +129,26 @@ export interface PlayerSource {
   via: string;
 }
 
+export type PlaybackPrefetchState =
+  | 'reading'
+  | 'done'
+  | 'failed'
+  | 'cancelled'
+  | 'queued'
+  | 'unavailable';
+
+/** 开始播放后后台整文件预读的结果。 */
+export interface PlaybackPrefetchStatus {
+  state: PlaybackPrefetchState;
+  total_bytes: number;
+  read_bytes: number;
+  failed_offset: number | null;
+  error: string | null;
+  declared_duration_sec: number | null;
+  effective_duration_sec: number | null;
+  analysis_error: string | null;
+}
+
 export interface DownloadRow {
   task_id: string;
   provider: string;

@@ -204,6 +204,7 @@ pub fn dirs_download() -> String {
 
 
 mod playback_cache;
+mod playback_prefetch;
 
 pub struct AppState {
     pub http: Arc<HttpClient>,
@@ -216,6 +217,7 @@ pub struct AppState {
     pub task_seq: AtomicU64,
     music_lock: Mutex<()>,
     playback_cache: playback_cache::PlaybackCache,
+    playback_prefetch: playback_prefetch::PlaybackPrefetch,
     /// 事件出口：桌面走 Tauri emit，mobile 走进度/失败队列
     pub host: Arc<dyn Host>,
     /// 装配时写入的自引用，后台任务用它拿到 Arc<AppState>
@@ -3227,6 +3229,7 @@ impl AppState {
             task_seq: AtomicU64::new(1),
             music_lock: Mutex::new(()),
             playback_cache: playback_cache::PlaybackCache::default(),
+            playback_prefetch: playback_prefetch::PlaybackPrefetch::default(),
             host,
             me: std::sync::OnceLock::new(),
         });

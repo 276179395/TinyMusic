@@ -53,6 +53,7 @@
     setEqualizerVolume,
   } from './lib/equalizer.svelte';
   import { showToast } from './lib/toast.svelte';
+  import { prefetchGuardTimes, stalledPlaybackAction } from '@tinymusic/shared/player/stall';
 
   // 自绘标题栏只出现在 Windows + Tauri（见 main.ts 的 data-chrome）
   const customChrome = document.documentElement.dataset.chrome === 'custom';
@@ -239,6 +240,71 @@
       if (audio) player.progress = audio.currentTime;
       persistPlayback(true);
     };
+    let lastMediaTime = -1;
+    let lastMediaAdvance = performance.now();
+    let lastEndedKey = '';
+    let lastStallRecovery = 0;
+    const finishFromWatchdog = (el: HTMLAudioElement) => {
+      if (!player.current) return;
+      const key = `${player.current.provider}:${player.current.id}`;
+      if (lastEndedKey === key) return;
+      lastEndedKey = key;
+      lastMediaAdvance = performance.now();
+      if (el.currentTime > 0) player.duration = el.currentTime;
+      player.progress = player.duration;
+      onEnded();
+      persistPlayback(true);
+    };
+    const playbackWatchdog = window.setInterval(() => {
+      const el = audio;
+      if (
+        !el ||
+        !el.currentSrc ||
+        el.currentSrc !== player.src ||
+        !player.current ||
+        el.paused ||
+        el.ended ||
+        player.status === 'error' ||
+        player.status === 'ended'
+      ) {
+        lastMediaTime = -1;
+        lastMediaAdvance = performance.now();
+        return;
+      }
+      const now = performance.now();
+      if (lastMediaTime < 0 || Math.abs(el.currentTime - lastMediaTime) >= 0.05) {
+        lastMediaTime = el.currentTime;
+        lastMediaAdvance = now;
+        lastEndedKey = '';
+        return;
+      }
+      const declared =
+        Number.isFinite(el.duration) && el.duration > 0 ? el.duration : player.duration;
+      const guard = prefetchGuardTimes(player.prefetch, declared);
+      if (guard.effectiveEndSec !== null && el.currentTime >= guard.effectiveEndSec + 0.35) {
+        finishFromWatchdog(el);
+        return;
+      }
+      const action = stalledPlaybackAction({
+        currentTime: el.currentTime,
+        duration: el.duration,
+        bufferedEnd: el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0,
+        stalledMs: now - lastMediaAdvance,
+        effectiveEndSec: guard.effectiveEndSec,
+        prefetchFailedAtSec: guard.failedAtSec,
+      });
+      if (action === 'end') {
+        finishFromWatchdog(el);
+      } else if (action === 'refresh' && now - lastStallRecovery >= 20_000) {
+        lastStallRecovery = now;
+        lastMediaAdvance = now;
+        void recoverSource().then((retried) => {
+          if (retried) return;
+          player.error = t('播放停滞，已尝试重新取流。可以点击重试。');
+          syncPlayback('error');
+        });
+      }
+    }, 1000);
     const onVisibility = () => {
       if (document.hidden) saveRecord();
     };
@@ -253,6 +319,7 @@
     return () => {
       unlisten?.();
       unlistenFailures?.();
+      window.clearInterval(playbackWatchdog);
       clearTimeout(firstCheck);
       clearInterval(updateTimer);
       document.removeEventListener('pointerdown', unlockEq, true);
@@ -518,7 +585,10 @@
     onloadedmetadata={(e) => {
       const a = e.currentTarget as HTMLAudioElement;
       const duration = isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
-      if (duration > 0) player.duration = duration;
+      if (duration > 0) {
+        const prefetchEnd = prefetchGuardTimes(player.prefetch, duration).effectiveEndSec;
+        player.duration = prefetchEnd ?? duration;
+      }
 
       // 恢复上次进度：等 metadata 就绪后再 seek，然后播放
       const seekTo = consumePendingSeek();

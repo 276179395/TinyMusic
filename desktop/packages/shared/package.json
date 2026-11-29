@@ -14,7 +14,8 @@
     "./quality": "./src/quality.ts",
     "./lyrics": "./src/lyrics.ts",
     "./eq": "./src/eq.ts",
-    "./player/queue": "./src/player/queue.ts"
+    "./player/queue": "./src/player/queue.ts",
+    "./player/stall": "./src/player/stall.ts"
   },
   "scripts": {
     "test": "vitest run",

@@ -64,6 +64,32 @@ async fn local_music_is_persisted_and_only_registered_files_are_playable() {
     assert_eq!(response.status().as_u16(), 206);
     assert_eq!(response.headers()["content-type"], "audio/wav");
     assert_eq!(response.bytes().await.unwrap().as_ref(), &wave[..12]);
+    let mut prefetch = dispatch::dispatch(
+        &app,
+        "player_prefetch",
+        json!({"track": track}),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for _ in 0..100 {
+        if prefetch["state"] != "reading" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        prefetch = dispatch::dispatch(
+            &app,
+            "player_prefetch_status",
+            json!({"track": track}),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(prefetch["state"], "done");
+    assert_eq!(prefetch["read_bytes"], prefetch["total_bytes"]);
     let detail = dispatch::dispatch(
         &app, "track_detail", json!({"provider": "local", "track": track}), None, None,
     )

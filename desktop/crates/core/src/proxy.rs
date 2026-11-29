@@ -19,6 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const LOCAL_FILE_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 const MAX_HEADER: usize = 8192;
 
 #[derive(Clone)]
@@ -112,8 +113,12 @@ impl StreamProxy {
         path: impl Into<std::path::PathBuf>,
         content_type: Option<String>,
     ) -> String {
-        self.register_source(Source::File(path.into()), content_type, TOKEN_TTL)
-            .await
+        self.register_source(
+            Source::File(path.into()),
+            content_type,
+            LOCAL_FILE_TOKEN_TTL,
+        )
+        .await
     }
 
     async fn register_source(
@@ -322,7 +327,7 @@ async fn serve_file(
         .map(|s| s.to_string())
         .unwrap_or_else(|| mime_for_path(path).to_string());
 
-    // `bytes=start-` / `bytes=start-end`；其它写法一律当整段
+    // `bytes=start-` / `bytes=start-end` / `bytes=-suffix`；其它写法一律当整段
     let mut start = 0u64;
     let mut end = size.saturating_sub(1);
     let mut partial = false;
@@ -336,10 +341,23 @@ async fn serve_file(
                 if let Ok(v) = a.parse::<u64>() {
                     start = v;
                 }
-            }
-            if !b.is_empty() {
-                if let Ok(v) = b.parse::<u64>() {
-                    end = v.min(size.saturating_sub(1));
+                if !b.is_empty() {
+                    if let Ok(v) = b.parse::<u64>() {
+                        end = v.min(size.saturating_sub(1));
+                    }
+                }
+            } else if !b.is_empty() {
+                if let Ok(suffix) = b.parse::<u64>() {
+                    if suffix == 0 {
+                        let resp = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nConnection: close\r\n\r\n",
+                            size
+                        );
+                        sock.write_all(resp.as_bytes()).await?;
+                        return Ok(());
+                    }
+                    start = size.saturating_sub(suffix);
+                    end = size.saturating_sub(1);
                 }
             }
             if size == 0 || start >= size {
@@ -444,6 +462,24 @@ mod tests {
         Arc::new(HttpClient::new(0, 4))
     }
 
+    async fn get(client: &reqwest::Client, url: &str, range: Option<&str>) -> reqwest::Response {
+        let mut last = None;
+        for _ in 0..4 {
+            let mut request = client.get(url).header(reqwest::header::CONNECTION, "close");
+            if let Some(range) = range {
+                request = request.header(reqwest::header::RANGE, range);
+            }
+            match request.send().await {
+                Ok(response) => return response,
+                Err(error) => {
+                    last = Some(error);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+        panic!("请求失败: {:?}", last);
+    }
+
     /// 本地文件（离线播放）要能整段读、也要能按 Range 读
     #[tokio::test]
     async fn serves_local_file_with_range() {
@@ -460,7 +496,7 @@ mod tests {
             .await;
 
         let http = reqwest::Client::new();
-        let full = http.get(&url).send().await.expect("整段请求");
+        let full = get(&http, &url, None).await;
         assert_eq!(full.status(), 200);
         assert_eq!(full.headers()["content-type"], "audio/mpeg");
         assert_eq!(full.headers()["accept-ranges"], "bytes");
@@ -468,17 +504,19 @@ mod tests {
         assert_eq!(body.len(), bytes.len());
         assert_eq!(&body[..], &bytes[..]);
 
-        let part = http
-            .get(&url)
-            .header(reqwest::header::RANGE, "bytes=1000-1099")
-            .send()
-            .await
-            .expect("Range 请求");
+        let part = get(&http, &url, Some("bytes=1000-1099")).await;
         assert_eq!(part.status(), 206);
         assert_eq!(part.headers()["content-range"], "bytes 1000-1099/4096");
         let piece = part.bytes().await.expect("读片段");
         assert_eq!(piece.len(), 100);
         assert_eq!(&piece[..], &bytes[1000..1100]);
+
+        let tail = get(&http, &url, Some("bytes=-100")).await;
+        assert_eq!(tail.status(), 206);
+        assert_eq!(tail.headers()["content-range"], "bytes 3996-4095/4096");
+        let piece = tail.bytes().await.expect("读文件尾部");
+        assert_eq!(piece.len(), 100);
+        assert_eq!(&piece[..], &bytes[3996..]);
 
         let _ = tokio::fs::remove_file(&path).await;
     }
@@ -492,7 +530,7 @@ mod tests {
         let url = proxy
             .register_file(std::env::temp_dir().join("tinymusic-not-here.mp3"), None)
             .await;
-        let resp = reqwest::Client::new().get(&url).send().await.expect("请求");
+        let resp = get(&reqwest::Client::new(), &url, None).await;
         assert_eq!(resp.status(), 404);
     }
 }
