@@ -15,7 +15,7 @@
   import { getVersion } from '@tauri-apps/api/app';
   import { ask, open as openDialog } from '@tauri-apps/plugin-dialog';
   import { slide } from 'svelte/transition';
-  import { checkForUpdates, openReleasePage, updateState } from '../lib/update.svelte';
+  import { checkForUpdates, openUpdateDialog, updateState } from '../lib/update.svelte';
   import {
     EQ_PRESETS,
     currentPresetName,
@@ -53,15 +53,6 @@
       updErr = t('检查失败：{err}', { err: String(e) });
     } finally {
       updBusy = false;
-    }
-  }
-
-  async function openDownloadPage() {
-    updErr = '';
-    try {
-      await openReleasePage();
-    } catch (e) {
-      updErr = t('打开下载页失败：{err}', { err: String(e) });
     }
   }
 
@@ -760,7 +751,7 @@
           {t('软件更新')}
           {#if updateState.version}
             <span class="st-desc">
-              {t('发现新版本 v{version}，请到 GitHub Release 下载安装包重新安装', { version: updateState.version })}
+              {t('发现新版本 v{version}，可以自动更新，或前往 GitHub Release 手动下载', { version: updateState.version })}
             </span>
           {:else if updMsg}
             <span class="st-desc">{updMsg}</span>
@@ -768,8 +759,8 @@
         </div>
         <div class="st-control">
           {#if updateState.version}
-            <button class="st-btn primary" onclick={openDownloadPage}>
-              {t('前往 GitHub 下载')}
+            <button class="st-btn primary" onclick={openUpdateDialog}>
+              {t('查看更新')}
             </button>
           {/if}
           <button class="st-btn" onclick={checkUpdate} disabled={updBusy}>

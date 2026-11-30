@@ -33,6 +33,7 @@
   import DownloadDialog from './components/DownloadDialog.svelte';
   import DownloadFailures from './components/DownloadFailures.svelte';
   import S3IntegrityDialog from './components/S3IntegrityDialog.svelte';
+  import UpdateDialog from './components/UpdateDialog.svelte';
   import ErrorNotice from './components/ErrorNotice.svelte';
   import { addFailures, loadFailures } from './lib/downloadFailures.svelte';
   import type { FailedDownload } from './lib/api';
@@ -529,7 +530,7 @@
           {#if n.name === 'settings' && updateState.version}
             <span
               class="nav-dot"
-              title={t('有新版本 {version}，点进来查看下载方式', { version: updateState.version })}
+              title={t('有新版本 {version}，点进来查看更新', { version: updateState.version })}
             ></span>
           {/if}
         </button>
@@ -563,6 +564,7 @@
   <DownloadDialog />
   <DownloadFailures />
   <S3IntegrityDialog />
+  <UpdateDialog />
   <EqualizerDialog />
   <ContextMenu />
   <Toast />

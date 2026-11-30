@@ -46,6 +46,26 @@ jobs:
         with:
           python-version: '3.12'
 
+      # latest.json 的 notes 直接取 Release 正文；先生成 GitHub 自动更新日志，
+      # 弹窗里才能显示本次版本实际改了什么。
+      - name: 生成 Release 更新日志
+        id: release_notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")
+          notes=$(gh api --method POST \
+            "repos/${{ github.repository }}/releases/generate-notes" \
+            -f tag_name="v${version}" \
+            -f target_commitish="${{ github.sha }}" \
+            --jq .body)
+          {
+            echo 'body<<TINYMUSIC_RELEASE_NOTES'
+            printf '%s\n' "$notes"
+            echo 'TINYMUSIC_RELEASE_NOTES'
+          } >> "$GITHUB_OUTPUT"
+
       # 老引擎（macOS 11/12 的 WKWebView）用的 sRGB 兜底是从设计令牌算出来的，
       # 令牌改了不重算就会悄悄过期：这里挡住。
       - name: 校验 sRGB 兜底
@@ -62,18 +82,15 @@ jobs:
           # 不做的话只有链接器盖的 linker-signed 戳，签名不覆盖 Resources，
           # macOS 会判定「应用已损坏，无法打开」。
           APPLE_SIGNING_IDENTITY: '-'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: desktop
           tagName: v__VERSION__
           releaseName: 'TinyMusic v__VERSION__'
-          releaseBody: |
-            跨平台音乐客户端（Tauri + Svelte）。发布页：https://github.com/276179395/TinyMusic/releases
-
-            - Windows：`TinyMusic_<版本>_x64-setup.exe`，或用 `.msi`
-
-            应用内只检查 GitHub 最新版本并提示下载新版安装包，不会自动下载或安装更新。
-
-            Windows 安装包未做代码签名。
+          releaseBody: ${{ steps.release_notes.outputs.body }}
           releaseDraft: false
           prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
           args: ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}

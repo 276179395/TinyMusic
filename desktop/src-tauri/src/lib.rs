@@ -255,48 +255,7 @@ fn open_download_dir(state: State<'_, Arc<AppState>>) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[derive(serde::Serialize)]
-struct LatestRelease {
-    version: String,
-}
-
-/// 读取 GitHub `/releases/latest` 跳转后的 tag。
-///
-/// 不走 API，避免未登录的 60 次/小时限流；也不在应用内下载或安装更新。
-#[tauri::command]
-async fn latest_release() -> Result<LatestRelease, String> {
-    let response = reqwest::Client::builder()
-        .user_agent(concat!("TinyMusic/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?
-        .head("https://github.com/276179395/TinyMusic/releases/latest")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub {}", response.status()));
-    }
-
-    let tag = response
-        .url()
-        .path_segments()
-        .and_then(|mut parts| parts.next_back())
-        .unwrap_or_default();
-    let version = tag.strip_prefix('v').unwrap_or(tag);
-    if !version
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_ascii_digit())
-    {
-        return Err("GitHub Release 缺少版本号".to_string());
-    }
-    Ok(LatestRelease {
-        version: version.to_string(),
-    })
-}
-
-/// 更新只跳转 GitHub Release，不在应用内下载或安装。
+/// 手动更新的兜底入口：用系统浏览器打开 GitHub Release。
 #[tauri::command]
 fn open_release_page() -> Result<(), String> {
     let url = "https://github.com/276179395/TinyMusic/releases/latest";
@@ -486,6 +445,8 @@ pub fn run() {
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .on_window_event(|window, event| {
             // 只有主窗口「关闭」才收进托盘。
             if window.label() != "main" {
@@ -519,7 +480,6 @@ pub fn run() {
             s3_download_batch,
             s3_integrity_fix,
             open_download_dir,
-            latest_release,
             open_release_page,
             theme_pack::read_theme_pack,
             theme_pack::list_theme_packs,

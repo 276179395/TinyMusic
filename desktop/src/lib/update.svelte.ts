@@ -1,77 +1,188 @@
-import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
+import { relaunch } from '@tauri-apps/plugin-process';
+import { check, type Update } from '@tauri-apps/plugin-updater';
 
-type LatestRelease = { version: string };
+export const RELEASE_PAGE_URL = 'https://github.com/276179395/TinyMusic/releases/latest';
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'installing'
+  | 'ready'
+  | 'error';
 
 /**
- * 后台静默检查的结果。
+ * 更新弹窗的共享状态。
  *
- * 只记「有没有新版」，不下载、不安装、也不拦启动：侧边栏「设置」挂一颗红点，
- * 用户点进设置后前往 GitHub Release 下载新版安装包覆盖安装。
+ * 启动检查只负责发现新版本并打开弹窗；真正的下载、签名校验和安装交给
+ * Tauri Updater。手动更新则保留 GitHub Release 作为兜底入口。
  */
-export const updateState = $state<{ version: string }>({ version: '' });
+export const updateState = $state({
+  open: false,
+  manualOpen: false,
+  phase: 'idle' as UpdatePhase,
+  currentVersion: '',
+  version: '',
+  notes: '',
+  date: '',
+  error: '',
+  downloaded: 0,
+  total: 0,
+  progress: null as number | null,
+});
 
-let inflight: Promise<string | null> | null = null;
+let pendingUpdate: Update | null = null;
+let checking: Promise<string | null> | null = null;
 
-function normalizeVersion(raw: string): string {
-  return raw.trim().replace(/^v/i, '');
-}
-
-function versionParts(raw: string): number[] {
-  const core = normalizeVersion(raw).split(/[+-]/, 1)[0] ?? '';
-  return core.split('.').map((part) => {
-    const value = Number.parseInt(part, 10);
-    return Number.isFinite(value) ? value : 0;
-  });
-}
-
-function isNewerVersion(latest: string, current: string): boolean {
-  const a = versionParts(latest);
-  const b = versionParts(current);
-  const length = Math.max(a.length, b.length);
-  for (let i = 0; i < length; i += 1) {
-    const left = a[i] ?? 0;
-    const right = b[i] ?? 0;
-    if (left !== right) return left > right;
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
   }
-  return false;
 }
 
-async function fetchLatestRelease(): Promise<string> {
-  const release = await invoke<LatestRelease>('latest_release');
-  const version = normalizeVersion(release.version);
-  if (!version) throw new Error('GitHub Release 缺少版本号');
-  return version;
+export function updateIsBusy(): boolean {
+  return (
+    updateState.phase === 'downloading' ||
+    updateState.phase === 'installing' ||
+    updateState.phase === 'ready'
+  );
 }
 
-async function runCheck(): Promise<string | null> {
-  const current = normalizeVersion(await getVersion());
-  const latest = await fetchLatestRelease();
-  const newer = isNewerVersion(latest, current);
-  updateState.version = newer ? latest : '';
-  return newer ? latest : null;
+export function openUpdateDialog() {
+  if (!updateState.version) return;
+  updateState.open = true;
 }
 
-/** 手动和后台检查共用同一次请求，避免设置页重复访问 GitHub。 */
-export function checkForUpdates(): Promise<string | null> {
-  if (!inflight) {
-    inflight = runCheck().finally(() => {
-      inflight = null;
+export function closeUpdateDialog() {
+  if (updateIsBusy()) return;
+  updateState.open = false;
+  updateState.manualOpen = false;
+}
+
+export function showManualUpdate() {
+  if (updateIsBusy()) return;
+  updateState.manualOpen = true;
+}
+
+async function runCheck(silent: boolean): Promise<string | null> {
+  updateState.phase = 'checking';
+  updateState.error = '';
+
+  try {
+    const found = await check({ timeout: 15_000 });
+    if (!found) {
+      if (pendingUpdate) {
+        await pendingUpdate.close().catch(() => {});
+        pendingUpdate = null;
+      }
+      updateState.open = false;
+      updateState.phase = 'idle';
+      updateState.currentVersion = '';
+      updateState.version = '';
+      updateState.notes = '';
+      updateState.date = '';
+      return null;
+    }
+
+    if (pendingUpdate && pendingUpdate.rid !== found.rid) {
+      await pendingUpdate.close().catch(() => {});
+    }
+    pendingUpdate = found;
+    updateState.currentVersion = found.currentVersion;
+    updateState.version = found.version;
+    updateState.notes = (found.body ?? '').trim();
+    updateState.date = found.date ?? '';
+    updateState.phase = 'available';
+    updateState.manualOpen = false;
+    updateState.open = true;
+    return found.version;
+  } catch (error) {
+    if (silent) {
+      updateState.phase = pendingUpdate ? 'available' : 'idle';
+      updateState.error = '';
+    } else {
+      updateState.phase = 'error';
+      updateState.error = errorText(error);
+    }
+    throw error;
+  }
+}
+
+function checkForUpdatesInternal(silent: boolean): Promise<string | null> {
+  if (pendingUpdate && updateState.phase === 'available') {
+    updateState.open = true;
+    return Promise.resolve(updateState.version);
+  }
+  if (!checking) {
+    checking = runCheck(silent).finally(() => {
+      checking = null;
     });
   }
-  return inflight;
+  return checking;
 }
 
-/** 安静地查一次；离线或网络错误都当作没这回事。 */
+/** 手动检查与后台检查共用一次请求，避免启动时重复访问更新源。 */
+export function checkForUpdates(): Promise<string | null> {
+  return checkForUpdatesInternal(false);
+}
+
+/** 启动后安静检查；发现新版会打开弹窗，网络错误不影响启动。 */
 export async function checkUpdatesSilently() {
   try {
-    await checkForUpdates();
+    await checkForUpdatesInternal(true);
   } catch {
-    /* 静默：下一次轮询再说 */
+    /* 离线或更新源暂不可用时保持安静，下次启动再试 */
   }
 }
 
-/** 在系统浏览器里打开最新 Release，不在应用内下载或安装。 */
+/** 下载并安装更新。Windows 安装阶段会退出应用，macOS 安装后主动重启。 */
+export async function installUpdate() {
+  if (!pendingUpdate || updateIsBusy()) return;
+
+  updateState.phase = 'downloading';
+  updateState.error = '';
+  updateState.manualOpen = false;
+  updateState.downloaded = 0;
+  updateState.total = 0;
+  updateState.progress = null;
+
+  try {
+    await pendingUpdate.downloadAndInstall(
+      (event) => {
+        if (event.event === 'Started') {
+          updateState.total = event.data.contentLength ?? 0;
+          updateState.downloaded = 0;
+          updateState.progress = updateState.total > 0 ? 0 : null;
+        } else if (event.event === 'Progress') {
+          updateState.downloaded += event.data.chunkLength;
+          updateState.progress =
+            updateState.total > 0
+              ? Math.min(1, updateState.downloaded / updateState.total)
+              : null;
+        } else {
+          updateState.phase = 'installing';
+          updateState.progress = 1;
+        }
+      },
+      { timeout: 10 * 60 * 1000 }
+    );
+
+    updateState.phase = 'ready';
+    updateState.progress = 1;
+    await relaunch();
+  } catch (error) {
+    updateState.phase = 'error';
+    updateState.error = errorText(error);
+  }
+}
+
+/** 在系统浏览器里打开最新 Release。 */
 export async function openReleasePage() {
   await invoke('open_release_page');
 }
