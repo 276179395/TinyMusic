@@ -324,6 +324,49 @@ async fn clearing_playback_cache_only_removes_managed_files() {
     assert!(download.is_file());
 }
 
+#[tokio::test]
+async fn cloud_track_prefers_existing_local_download_before_streaming() {
+    let app = state("cloud-local-first").await;
+    let wave = b"RIFF\x26\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x02\x00\x00\x00\x00\x00";
+    let path = app
+        .config_dir()
+        .join("downloads")
+        .join("Local")
+        .join("专辑")
+        .join("歌曲.wav");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, wave).unwrap();
+    let track = tinymusic_core::model::Track {
+        provider: "s3".into(),
+        id: "音乐/歌曲.wav".into(),
+        title: "歌曲".into(),
+        ..Default::default()
+    };
+    app.storage
+        .insert_download(
+            "existing-local",
+            &track,
+            tinymusic_core::model::Quality::Lossless,
+            path.to_str().unwrap(),
+            wave.len() as i64,
+            "done",
+        )
+        .unwrap();
+
+    let source = dispatch::dispatch(
+        &app,
+        "player_open",
+        json!({"track": track, "quality": "lossless"}),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(source["via"], "local");
+    assert_eq!(source["bytes"], wave.len());
+}
+
 async fn state(name: &str) -> Arc<AppState> {
     let dir = tmpdir(name);
     let _ = std::fs::remove_dir_all(&dir);
