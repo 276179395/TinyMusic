@@ -4,14 +4,20 @@
 
 use std::sync::Arc;
 mod theme_pack;
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
 use tauri::ipc::Channel;
+#[cfg(not(target_os = "android"))]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(target_os = "android")))]
 use tauri::tray::MouseButtonState;
+#[cfg(not(target_os = "android"))]
 use tauri::tray::TrayIconBuilder;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(all(
+    not(target_os = "android"),
+    any(target_os = "windows", target_os = "macos")
+))]
 use tauri::tray::{MouseButton, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 
@@ -21,6 +27,12 @@ use tinymusic_app::{
 use tinymusic_core::model::*;
 use tinymusic_core::storage::FailedDownload;
 
+#[cfg(target_os = "android")]
+fn portable_directory(_name: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(not(target_os = "android"))]
 fn portable_directory(name: &str) -> Option<std::path::PathBuf> {
     if tauri::is_dev() {
         return None;
@@ -236,6 +248,7 @@ fn os_version() -> String {
     String::new()
 }
 
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn open_download_dir(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let dir = std::path::absolute(state.settings_snapshot().music_dir)
@@ -255,7 +268,14 @@ fn open_download_dir(state: State<'_, Arc<AppState>>) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn open_download_dir(_state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    Err("Android 端暂不支持打开下载目录".into())
+}
+
 /// 手动更新的兜底入口：用系统浏览器打开 GitHub Release。
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn open_release_page() -> Result<(), String> {
     let url = "https://github.com/276179395/TinyMusic/releases/latest";
@@ -272,6 +292,12 @@ fn open_release_page() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn open_release_page() -> Result<(), String> {
+    Err("Android 端暂不支持桌面更新入口".into())
+}
+
 // ---------- 网盘（S3）----------
 
 
@@ -279,6 +305,7 @@ fn open_release_page() -> Result<(), String> {
 
 
 
+#[cfg(not(target_os = "android"))]
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -289,6 +316,7 @@ fn show_main(app: &tauri::AppHandle) {
 
 
 /// 托盘菜单文案：跟随界面语言（前端启动和切换语言时都会调 set_ui_language）
+#[cfg(not(target_os = "android"))]
 fn tray_menu_for(app: &tauri::AppHandle, lang: &str) -> tauri::Result<Menu<tauri::Wry>> {
     let (show_t, toggle_t, prev_t, next_t, quit_t) = if lang == "en" {
         (
@@ -315,6 +343,7 @@ fn tray_menu_for(app: &tauri::AppHandle, lang: &str) -> tauri::Result<Menu<tauri
     )
 }
 
+#[cfg(not(target_os = "android"))]
 fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let menu = tray_menu_for(app.handle(), "zh")?;
 
@@ -383,6 +412,7 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
 
 
 /// 界面语言变化时重画托盘菜单（前端 initI18n / setLanguage 会调用）
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn set_ui_language(app: tauri::AppHandle, lang: String) -> Result<(), String> {
     let Some(tray) = app.tray_by_id("main") else {
@@ -392,8 +422,15 @@ fn set_ui_language(app: tauri::AppHandle, lang: String) -> Result<(), String> {
     tray.set_menu(Some(menu)).map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn set_ui_language(_lang: String) -> Result<(), String> {
+    Ok(())
+}
+
 
 /// 前端主动把窗口收进托盘（设置页/快捷键都能用）
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn hide_to_tray(app: tauri::AppHandle) -> Result<(), String> {
     let w = app
@@ -402,11 +439,17 @@ fn hide_to_tray(app: tauri::AppHandle) -> Result<(), String> {
     w.hide().map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn hide_to_tray() -> Result<(), String> {
+    Ok(())
+}
+
 // ---------- 启动 ----------
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -441,12 +484,16 @@ pub fn run() {
             }
 
             // 托盘图标 + 右键菜单：关窗口后还能控制播放
+            #[cfg(not(target_os = "android"))]
             build_tray(app)?;
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init());
+
+    #[cfg(not(target_os = "android"))]
+    let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
         .on_window_event(|window, event| {
             // 只有主窗口「关闭」才收进托盘。
             if window.label() != "main" {
@@ -467,7 +514,9 @@ pub fn run() {
                     });
                 }
             }
-        })
+        });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             tm_invoke,
             local_music_input_dir,

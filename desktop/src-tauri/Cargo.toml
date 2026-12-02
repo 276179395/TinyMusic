@@ -7,10 +7,7 @@ description = "TinyMusic — 轻量多平台音乐客户端"
 
 [lib]
 name = "tinymusic_shell"
-# 桌面端只需要 rlib。`staticlib` / `cdylib` 是移动端（iOS/Android）才需要的产物：
-# 在 Windows + MinGW 上链接 cdylib 会因为导出符号超过 65535 个而失败
-# （ld: error: export ordinal too large）。要出移动包时再临时加回来。
-crate-type = ["rlib"]
+crate-type = ["rlib", "cdylib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -26,5 +23,7 @@ tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tauri-plugin-updater = "2"

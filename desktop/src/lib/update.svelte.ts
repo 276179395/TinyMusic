@@ -36,6 +36,10 @@ export const updateState = $state({
 let pendingUpdate: Update | null = null;
 let checking: Promise<string | null> | null = null;
 
+function updatesSupported(): boolean {
+  return typeof navigator === 'undefined' || !/Android/i.test(navigator.userAgent);
+}
+
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === 'string') return error;
@@ -115,6 +119,11 @@ async function runCheck(silent: boolean): Promise<string | null> {
 }
 
 function checkForUpdatesInternal(silent: boolean): Promise<string | null> {
+  if (!updatesSupported()) {
+    updateState.phase = 'idle';
+    updateState.error = '';
+    return Promise.resolve(null);
+  }
   if (pendingUpdate && updateState.phase === 'available') {
     updateState.open = true;
     return Promise.resolve(updateState.version);
@@ -134,6 +143,7 @@ export function checkForUpdates(): Promise<string | null> {
 
 /** 启动后安静检查；发现新版会打开弹窗，网络错误不影响启动。 */
 export async function checkUpdatesSilently() {
+  if (!updatesSupported()) return;
   try {
     await checkForUpdatesInternal(true);
   } catch {

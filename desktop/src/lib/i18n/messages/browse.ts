@@ -12,6 +12,7 @@ export const browse: Record<string, string> = {
   '重命名收藏夹': 'Rename folder',
   '删除收藏夹 {name}': 'Delete folder {name}',
   '收藏夹名称': 'Folder name',
+  '本地收藏夹': 'Local folders',
   '选择收藏夹': 'Choose folders',
   '从收藏夹移除 {title}': 'Remove {title} from this folder',
   '在「本地」选择曲目旁的收藏夹按钮来添加歌曲': 'Use the folder button beside a track in Local to add it here',

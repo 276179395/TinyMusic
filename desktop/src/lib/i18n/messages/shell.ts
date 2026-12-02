@@ -3,6 +3,7 @@ export const shell: Record<string, string> = {
   // ---- 侧边栏 / 窗口 ----
   '推荐': 'Recommended',
   '搜索': 'Search',
+  '主导航': 'Main navigation',
   '喜欢': 'Favorites',
   '下载': 'Downloads',
   '网盘': 'Cloud',

@@ -27,6 +27,8 @@
     maybeCachePlayback,
   } from './lib/player.svelte';
   import PlayerBar from './components/PlayerBar.svelte';
+  import MobileTopBar from './components/MobileTopBar.svelte';
+  import MobileTabBar from './components/MobileTabBar.svelte';
   import EqualizerDialog from './components/EqualizerDialog.svelte';
   import TitleBar from './components/TitleBar.svelte';
   import WindowControls from './components/WindowControls.svelte';
@@ -431,6 +433,7 @@
 <svelte:window onresize={measureNav} />
 
 <div class="app">
+  <MobileTopBar />
   {#if customChrome}
     <TitleBar />
   {/if}
@@ -556,6 +559,8 @@
   <footer>
     <PlayerBar />
   </footer>
+
+  <MobileTabBar />
 
   {#if player.lyricsOpen && player.current}
     <Lyrics />

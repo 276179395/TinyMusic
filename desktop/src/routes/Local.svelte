@@ -6,16 +6,22 @@
   import { api, type LocalMusicItem, type Track } from '../lib/api';
   import { icons, ICON_SIZE } from '../lib/icons';
   import { t } from '../lib/i18n.svelte';
+  import { go } from '../lib/router.svelte';
   import { LOCAL_MUSIC_CHANGED_EVENT, player, playTrack, removeAt } from '../lib/player.svelte';
   import { openTrackMenu } from '../lib/trackMenu.svelte';
   import { ctxMenu, openMenuAt } from '../lib/contextmenu.svelte';
-  import { FAVORITES_FOLDER, initializeLocalFolders, localFolders, localTrackKey, refreshLocalFolders, setLocalFolderTrack } from '../lib/localFolders.svelte';
+  import { FAVORITES_FOLDER, createLocalFolder, initializeLocalFolders, localFolders, localTrackKey, refreshLocalFolders, setLocalFolderTrack } from '../lib/localFolders.svelte';
 
   let { folderId }: { folderId?: string } = $props();
   let items = $state<LocalMusicItem[]>([]);
   let searchQuery = $state('');
   let searchInput = $state<HTMLInputElement>();
   let addMenuOpen = $state(false);
+  let creatingMobileFolder = $state(false);
+  let mobileFolderName = $state('');
+  let mobileFolderInput = $state<HTMLInputElement>();
+  let mobileFolderForm = $state<HTMLFormElement>();
+  let mobileFolderBusy = $state(false);
   const folder = $derived(localFolders.items.find((item) => item.id === folderId));
   const favorites = $derived(folderId === FAVORITES_FOLDER);
   const folderTitle = $derived(favorites ? t('喜欢') : folder?.name ?? t('本地音乐'));
@@ -42,10 +48,27 @@
     if (folderId === shownFolderId) return;
     shownFolderId = folderId;
     searchQuery = '';
+    creatingMobileFolder = false;
   });
 
   $effect(() => {
     if (!ctxMenu.open) addMenuOpen = false;
+  });
+
+  $effect(() => {
+    if (creatingMobileFolder) mobileFolderInput?.focus();
+  });
+
+  $effect(() => {
+    if (!creatingMobileFolder) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const input = mobileFolderInput;
+      const target = event.target;
+      if (input && target instanceof Node && input.contains(target)) return;
+      cancelMobileFolder();
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
   });
 
   async function refresh() {
@@ -159,6 +182,31 @@
     searchInput?.focus();
   }
 
+  async function addMobileFolder(event: SubmitEvent) {
+    event.preventDefault();
+    const name = mobileFolderName.trim();
+    if (!name || mobileFolderBusy) return;
+    mobileFolderBusy = true;
+    error = '';
+    try {
+      const id = await createLocalFolder(name);
+      mobileFolderName = '';
+      creatingMobileFolder = false;
+      go({ name: 'local', folderId: id });
+    } catch (err) {
+      error = String(err);
+    } finally {
+      mobileFolderBusy = false;
+    }
+  }
+
+  function cancelMobileFolder(force = false) {
+    if (mobileFolderBusy) return;
+    if (!force && mobileFolderName.trim()) return;
+    creatingMobileFolder = false;
+    mobileFolderName = '';
+  }
+
   function onSearchKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
     event.preventDefault();
@@ -229,6 +277,73 @@
     </div>
   </div>
 
+  <div class="mobile-library-row">
+    <div class="mobile-library-nav" aria-label={t('本地收藏夹')}>
+      <button
+        type="button"
+        class:on={!folderId}
+        aria-current={!folderId ? 'page' : undefined}
+        onclick={() => go({ name: 'local' })}
+      >
+        {t('全部')}
+      </button>
+      {#each localFolders.items as item (item.id)}
+        <button
+          type="button"
+          class:on={folderId === item.id}
+          aria-current={folderId === item.id ? 'page' : undefined}
+          onclick={() => go({ name: 'local', folderId: item.id })}
+        >
+          {item.id === FAVORITES_FOLDER ? t('喜欢') : item.name}
+        </button>
+      {/each}
+    </div>
+    {#if creatingMobileFolder}
+      <form
+        class="mobile-folder-form"
+        bind:this={mobileFolderForm}
+        onsubmit={addMobileFolder}
+        onfocusout={(event) => {
+          const next = event.relatedTarget;
+          if (next instanceof Node && event.currentTarget.contains(next)) return;
+          cancelMobileFolder();
+        }}
+      >
+        <input
+          bind:this={mobileFolderInput}
+          bind:value={mobileFolderName}
+          maxlength="60"
+          placeholder={t('收藏夹名称')}
+          aria-label={t('收藏夹名称')}
+          disabled={mobileFolderBusy}
+          onkeydown={(event) => {
+            if (event.key === 'Escape') cancelMobileFolder(true);
+          }}
+        />
+        <button
+          class="mobile-folder-submit"
+          type="submit"
+          title={t('新建收藏夹')}
+          aria-label={t('新建收藏夹')}
+          disabled={!mobileFolderName.trim() || mobileFolderBusy}
+        >
+          <HugeiconsIcon icon={icons.plus} size={ICON_SIZE.inline} />
+        </button>
+      </form>
+    {:else}
+      <button
+        class="mobile-folder-add"
+        type="button"
+        title={t('新建收藏夹')}
+        aria-label={t('新建收藏夹')}
+        aria-expanded={creatingMobileFolder}
+        onclick={() => (creatingMobileFolder = true)}
+      >
+        <HugeiconsIcon icon={icons.plus} size={ICON_SIZE.inline} />
+      </button>
+    {/if}
+  </div>
+
   {#if error || loadError}
     <ErrorNotice text={error || loadError} />
   {/if}
@@ -292,6 +407,14 @@
 </div>
 
 <style>
+  .mobile-library-row {
+    display: none;
+  }
+
+  .mobile-library-nav {
+    display: none;
+  }
+
   .local-summary {
     flex-wrap: wrap;
     gap: 12px 16px;
@@ -422,6 +545,158 @@
   }
   .empty p {
     margin: 0;
+  }
+  @media (max-width: 760px) {
+    .mobile-library-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin: 0 -16px 12px;
+      padding: 0 16px 2px;
+    }
+    .mobile-library-nav {
+      display: flex;
+      flex: 1 1 auto;
+      flex-wrap: nowrap;
+      gap: 7px;
+      min-width: 0;
+      padding: 0;
+      overflow-x: auto;
+      overflow-y: hidden;
+      overscroll-behavior-x: contain;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    .mobile-library-nav::-webkit-scrollbar {
+      display: none;
+    }
+    .mobile-library-nav button {
+      flex: none;
+      height: 32px;
+      padding: 0 13px;
+      border: 1px solid var(--line-strong);
+      border-radius: 999px;
+      color: var(--fg2);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .mobile-library-nav button.on {
+      border-color: transparent;
+      background-color: var(--glass-state);
+      box-shadow: var(--state-shadow);
+      color: var(--fg);
+    }
+    .mobile-folder-add {
+      width: 40px;
+      height: 40px;
+      padding: 0;
+      display: grid;
+      place-items: center;
+      border: 0;
+      border-radius: 50%;
+      background: transparent;
+      color: var(--fg3);
+      transition:
+        color 140ms ease-out,
+        background-color 140ms ease-out,
+        box-shadow 140ms ease-out,
+        transform 120ms ease-out;
+    }
+    .mobile-folder-add:hover:not(:disabled),
+    .mobile-folder-add:focus-visible {
+      background-color: var(--glass-state);
+      box-shadow: var(--state-shadow);
+      color: var(--fg);
+    }
+    .mobile-folder-add:active:not(:disabled) {
+      transform: scale(0.9);
+    }
+    .mobile-folder-add :global(svg) {
+      transition: transform 140ms ease-out;
+    }
+    .mobile-folder-add:active:not(:disabled) :global(svg) {
+      transform: rotate(90deg);
+    }
+    .mobile-folder-form {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .mobile-folder-form input {
+      width: 124px;
+      height: 32px;
+      padding: 0 10px;
+      border: 1px solid var(--focus-line);
+      border-radius: 999px;
+      background-color: var(--field);
+      color: var(--fg);
+      font-size: 12px;
+      outline: none;
+    }
+    .mobile-folder-submit {
+      width: 40px;
+      height: 40px;
+      padding: 0;
+      display: grid;
+      place-items: center;
+      border: 0;
+      background: transparent;
+      color: var(--fg2);
+    }
+    .local-summary {
+      padding-right: 44px;
+      font-size: 22px;
+    }
+    .local-tools {
+      display: contents;
+    }
+    .local-search {
+      order: 3;
+      flex: 0 0 100%;
+      max-width: none;
+    }
+    .local-title {
+      order: 1;
+    }
+    .add-music,
+    .play-all {
+      order: 2;
+    }
+    .add-music {
+      position: relative;
+      top: 2px;
+      width: 40px;
+      height: 40px;
+      border: 0;
+      background: transparent;
+    }
+    .add-music::before {
+      content: '';
+      position: absolute;
+      inset: 10px;
+      border: 1px solid var(--line-strong);
+      border-radius: 50%;
+      transition:
+        background-color 140ms ease-out,
+        border-color 140ms ease-out;
+    }
+    .add-music:hover:not(:disabled) {
+      background: transparent;
+    }
+    .add-music:hover:not(:disabled)::before {
+      border-color: var(--fg2);
+      background-color: var(--hover);
+    }
+    .add-music :global(svg) {
+      position: relative;
+      width: 13px;
+      height: 13px;
+    }
+    .play-all {
+      width: 34px;
+      height: 34px;
+    }
   }
   ul {
     list-style: none;
