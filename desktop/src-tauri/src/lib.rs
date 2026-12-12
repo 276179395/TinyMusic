@@ -31,7 +31,12 @@ fn portable_directory(name: &str) -> Option<std::path::PathBuf> {
         .find(|path| path.extension().is_some_and(|ext| ext == "app"))
         .unwrap_or(&exe)
         .parent()?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let base = std::env::var_os("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+        .or_else(|| exe.parent().map(std::path::Path::to_path_buf))?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let base = exe.parent()?;
     let dir = base.join(name);
     std::fs::create_dir_all(&dir).ok()?;
@@ -454,7 +459,8 @@ pub fn run() {
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<Arc<AppState>>();
-                if state.settings_snapshot().close_to_tray {
+                let has_tray = window.app_handle().tray_by_id("main").is_some();
+                if state.settings_snapshot().close_to_tray && has_tray {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {

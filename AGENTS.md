@@ -24,7 +24,7 @@
 - 同目录同名歌词和封面随音频保存；源端缺少附属文件时，音频仍可完成下载。音频取回失败时保留可重试的失败记录。
 - 播放依次尝试本地下载、完整缓存和网盘流。当前在线曲目实际播放覆盖三分之一时，由前端通知 `app::playback_cache`。缓存复用网盘下载逻辑，手动下载也可复用完整缓存。
 - 缓存任务串行执行，不写下载记录。缓存文件放在所选目录下的 `TinyMusic-playback-cache` 子目录。清空取消当前和排队的缓存任务，只处理当前选定目录中的受管理文件。
-- 当前构建目标是 Windows 和 macOS 桌面端。旧音源数据用于兼容已有本地下载。
+- 当前构建目标是 Windows、macOS 和 Linux 桌面端。Linux 发布 `.deb` 与 AppImage；旧音源数据用于兼容已有本地下载。
 
 ## 外观与主题包
 
@@ -38,6 +38,7 @@
     cd desktop && pnpm dev                     # 桌面前端（vite，:1420）
     cd desktop && pnpm tauri dev               # 桌面完整应用
     cd desktop && pnpm build                   # 桌面前端产物
+    cd desktop && pnpm tauri build --bundles deb,appimage  # Linux 发布包
     cd desktop && cargo build -p tinymusic     # 桌面壳（Tauri）
     cd desktop && cargo test -p tinymusic-core # 协议层测试
     cd desktop && cargo run -p tinymusic-server --example s3_stub -- --port 9100 --dir /tmp/tm-s3stub

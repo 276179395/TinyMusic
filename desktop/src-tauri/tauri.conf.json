@@ -42,8 +42,35 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "category": "Music",
+    "shortDescription": "轻量 WebDAV / S3 桌面音乐播放器",
+    "longDescription": "TinyMusic is a lightweight desktop music player for WebDAV and S3-compatible storage, with offline downloads, playlists, favorites and lyrics.",
+    "homepage": "https://github.com/276179395/TinyMusic",
     "publisher": "TinyMusic",
-    "copyright": "Copyright © 2026 TinyMusic"
+    "copyright": "Copyright © 2026 TinyMusic",
+    "linux": {
+      "deb": {
+        "section": "sound",
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1",
+          "libxdo3",
+          "xdg-utils",
+          "gstreamer1.0-plugins-base",
+          "gstreamer1.0-plugins-good",
+          "gstreamer1.0-plugins-ugly",
+          "gstreamer1.0-libav"
+        ],
+        "recommends": [
+          "gstreamer1.0-plugins-bad",
+          "gstreamer1.0-pulseaudio"
+        ]
+      },
+      "appimage": {
+        "bundleMediaFramework": true
+      }
+    }
   },
   "plugins": {
     "updater": {

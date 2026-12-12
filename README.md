@@ -1,6 +1,6 @@
 # TinyMusic
 
-适用于 Windows 和 macOS 的桌面音乐播放器，支持播放自建 WebDAV 和 S3 兼容存储中的音乐。
+适用于 Windows、macOS 和 Linux 的桌面音乐播放器，支持播放自建 WebDAV 和 S3 兼容存储中的音乐。
 
 **[源码](https://github.com/276179395/TinyMusic)** · **[问题反馈](https://github.com/276179395/TinyMusic/issues)** · **[上游官网](https://redcarl.github.io/TinyMusic/)**
 
@@ -28,9 +28,9 @@ TinyMusic/
 - 在「网盘」歌单中点单曲右侧的下载按钮，或点「下载全部」。WebDAV 和 S3 会把原始音频写入音乐库的 `Local/歌曲名/` 子目录，同时保存可用的同名歌词和封面。
 - 下载完成后，在「下载记录」双击曲目即可离线播放。仍保存在磁盘上的旧下载也能继续播放。
 - 在「本地」可多选「添加音乐文件」，也可用「添加文件夹」一次导入该文件夹及其所有子文件夹中的 MP3、FLAC、M4A、AAC、OGG 和 WAV。两个选择窗口都从 `input` 打开。导入会把原始音频和已有的同名歌词、封面复制到音乐库的 `Local/`，源文件保留在原处。
-- Windows 安装包会在程序旁创建 `input`；macOS 安装后首次启动时在 `TinyMusic.app` 旁创建。程序旁不可写时使用应用配置目录下的 `input`，开发版使用配置目录下的 `dev/input`。
+- Windows 安装包会在程序旁创建 `input`；macOS 安装后首次启动时在 `TinyMusic.app` 旁创建；Linux AppImage 在 `.AppImage` 旁创建。程序旁不可写时使用应用配置目录下的 `input`，开发版使用配置目录下的 `dev/input`。
 - 「本地」显示音乐库 `Local/` 下的歌曲，打开时每秒刷新一次。点「本地」右侧的加号可新建收藏夹。每个收藏夹在音乐库根目录下有同名文件夹，其中每首歌曲的 `track.json` 引用 `Local/` 下的相对路径。收藏夹共用入库的音频副本。
-- 音乐库默认使用软件旁边的 `Music/`。软件目录无法写入时使用应用配置目录下的 `Music/`。在「设置 → 下载」可打开另一音乐库，或把当前音乐库复制到空目录后切换。两种操作都保留旧目录。升级后会复制仍可读取的旧歌曲，并迁移可解析的本地收藏关系。
+- 音乐库默认使用软件旁边的 `Music/`。AppImage 会使用 `.AppImage` 所在目录；Windows、macOS 和 `.deb` 安装版目录不可写时使用应用配置目录下的 `Music/`。在「设置 → 下载」可打开另一音乐库，或把当前音乐库复制到空目录后切换。两种操作都保留旧目录。升级后会复制仍可读取的旧歌曲，并迁移可解析的本地收藏关系。
 
 ## 播放缓存
 
@@ -85,7 +85,7 @@ TinyMusic/
 
 ### 其他
 
-- 关闭窗口默认收进系统托盘，播放不中断（可以在设置里改）
+- Windows / macOS 关闭窗口默认收进系统托盘，播放不中断；Linux 默认直接退出，可在设置里改为收进托盘（需要桌面环境支持 AppIndicator / StatusNotifier）
 - 双击托盘图标可恢复并聚焦主窗口，右键打开托盘菜单
 - 跟随系统的浅色 / 深色主题，也可以手动指定
 - 「设置 → 外观」提供跟随系统、深色、浅色和自定义四种主题。选择「自定义」后可导入本地 CSS 主题包，或为应用外观选择纯色或本地图片背景。格式与示例见 [主题包指南](<desktop/docs/CSS 主题包.md>)
@@ -104,11 +104,24 @@ TinyMusic/
 |---|---|
 | Windows | Windows 10 / 11，64 位 |
 | macOS | macOS 11 及以上，Apple 芯片或 Intel |
+| Linux | Ubuntu 22.04+、Debian 12+ 等 x64 发行版；提供 `.deb` 与 AppImage |
+
+Linux 安装：
+
+```bash
+sudo apt install ./TinyMusic_<版本>_amd64.deb
+
+chmod +x TinyMusic_<版本>_amd64.AppImage
+./TinyMusic_<版本>_amd64.AppImage
+```
 
 - macOS 13 以下（11 / 12）会自动改用**边框材质**：去掉毛玻璃、卡片换成实色 + 1px 边框，
   界面结构与新版完全一致。也可以在「设置 → 外观 → 玻璃材质」手动切换
 - macOS 首次打开若提示「已损坏」，在 Finder 里右键选择「打开」即可（安装包没有做 Apple 公证）
 - Windows 安装包暂未做代码签名，SmartScreen 若提示「未知发布者」，选择「仍要运行」
+- Linux AppImage 自带 GStreamer 媒体组件；`.deb` 会安装相同的播放依赖。AppImage 需要系统提供 FUSE 2，无法使用时可通过 `--appimage-extract-and-run` 启动
+- Linux 的托盘图标依赖桌面环境支持 AppIndicator / StatusNotifier；没有托盘对象时关闭窗口会直接退出，不会把窗口留在后台
+- Linux 安装包未做 GPG 签名，请从本仓库的 GitHub Releases 下载
 
 ---
 
@@ -134,11 +147,11 @@ TinyMusic/
 cd desktop
 pnpm install
 pnpm tauri dev          # 开发
-pnpm tauri build        # 打包
+pnpm tauri build        # 打包（Linux 生成 deb 和 AppImage）
 
 cargo test -p tinymusic-core   # 协议层测试，不需要 Tauri
 ```
 
-需要 Node.js、pnpm 和 Rust 工具链。
+需要 Node.js、pnpm 和 Rust 工具链。Linux 构建依赖与打包细节见 [`desktop/docs/Linux 打包.md`](<desktop/docs/Linux 打包.md>)。
 
 </details>

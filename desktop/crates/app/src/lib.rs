@@ -93,7 +93,7 @@ pub struct Settings {
     pub webdav_password: String,
 
     // ---- 窗口 / 托盘 ----
-    #[serde(default = "default_true")]
+    #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
 
     // ---- 均衡器 ----
@@ -133,8 +133,8 @@ pub fn default_s3_prefix() -> String {
 }
 
 
-pub fn default_true() -> bool {
-    true
+fn default_close_to_tray() -> bool {
+    !cfg!(target_os = "linux")
 }
 
 
@@ -160,7 +160,7 @@ impl Default for Settings {
             webdav_root: default_webdav_root(),
             webdav_username: String::new(),
             webdav_password: String::new(),
-            close_to_tray: true,
+            close_to_tray: default_close_to_tray(),
             eq_enabled: false,
             eq_gains: vec![0.0; 10],
             eq_preamp: 0.0,

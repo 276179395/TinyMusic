@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.macos && '[{"platform":"windows-latest","target":"","label":"Windows-x64"},{"platform":"macos-latest","target":"aarch64-apple-darwin","label":"macOS-arm64"},{"platform":"macos-latest","target":"x86_64-apple-darwin","label":"macOS-x64"}]' || '[{"platform":"windows-latest","target":"","label":"Windows-x64"}]') }}
+        include: ${{ fromJSON(inputs.macos && '[{"platform":"windows-latest","target":"","label":"Windows-x64"},{"platform":"ubuntu-22.04","target":"","label":"Linux-x64"},{"platform":"macos-latest","target":"aarch64-apple-darwin","label":"macOS-arm64"},{"platform":"macos-latest","target":"x86_64-apple-darwin","label":"macOS-x64"}]' || '[{"platform":"windows-latest","target":"","label":"Windows-x64"},{"platform":"ubuntu-22.04","target":"","label":"Linux-x64"}]') }}
 
     runs-on: ${{ matrix.platform }}
     name: ${{ matrix.label }}
@@ -41,6 +41,30 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: 'desktop -> target'
+
+      - name: 安装 Linux 系统依赖
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            libfuse2 \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            patchelf \
+            wget \
+            xdg-utils \
+            gstreamer1.0-libav \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-ugly
 
       - uses: actions/setup-python@v5
         with:
@@ -91,6 +115,6 @@ jobs:
           releaseBody: ${{ steps.release_notes.outputs.body }}
           releaseDraft: false
           prerelease: false
-          includeUpdaterJson: true
+          uploadUpdaterJson: true
           updaterJsonPreferNsis: true
           args: ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
