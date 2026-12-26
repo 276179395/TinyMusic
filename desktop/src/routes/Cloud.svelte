@@ -1,13 +1,14 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { HugeiconsIcon } from '@hugeicons/svelte';
-  import { api, type S3PlaylistInfo, type S3TrackRow } from '../lib/api';
+  import { api, type S3PlaylistInfo, type S3TrackRow, type PlaylistRename } from '../lib/api';
   import { icons, ICON_SIZE } from '../lib/icons';
   import { go } from '../lib/router.svelte';
   import { appCfg, refreshAppCfg } from '../lib/config.svelte';
   import { showToast } from '../lib/toast.svelte';
   import { openMenuAt } from '../lib/contextmenu.svelte';
-  import { player, playTrack, playNext, toggle } from '../lib/player.svelte';
+  import { refreshLocalFolders } from '../lib/localFolders.svelte';
+  import { player, playTrack, playNext, toggle, persistPlayback } from '../lib/player.svelte';
   import CloudSkeleton from '../components/CloudSkeleton.svelte';
   import FavoriteButton from '../components/FavoriteButton.svelte';
   import MorphIcon from '../components/MorphIcon.svelte';
@@ -25,6 +26,8 @@
   let loading = $state(true);
   let detailLoading = $state(false);
   let err = $state('');
+  let listingFailed = $state(false);
+  let listRequest = 0;
 
   const listSkel = delayedVisible(() => loading && appCfg.s3Enabled && lists.length === 0);
   const detailSkel = delayedVisible(() => detailLoading);
@@ -41,7 +44,7 @@
   let dragging = $state(false);
 
   function onRowMouseDown(e: MouseEvent, i: number) {
-    if (e.button !== 0) return;
+    if (listingFailed || e.button !== 0) return;
     if (lists[i]?.root) return; // 「未分类」固定在最后，不参与排序
     const el = e.target as HTMLElement;
     if (el.closest('button')) return;
@@ -98,16 +101,52 @@
   const FAVORITES = '喜欢';
 
   async function loadList() {
+    const request = ++listRequest;
     loading = true;
     err = '';
     try {
-      await refreshAppCfg();
-      lists = appCfg.s3Enabled ? await api.s3Playlists() : [];
+      const settings = await refreshAppCfg();
+      if (request !== listRequest) return;
+      if (!settings || !appCfg.s3Enabled) {
+        lists = [];
+        listingFailed = false;
+        return;
+      }
+      const result = await api.playlistListing();
+      if (request !== listRequest) return;
+      lists = result.playlists;
+      listingFailed = !!result.error;
+      if (result.error) {
+        const hint = /HTTP (401|403)\b/.test(result.error)
+          ? t('请检查网盘凭据和访问权限。')
+          : t('网盘刷新失败。');
+        err = hint + (lists.length ? t('正在显示上次成功读取的歌单和数量。') : '') + ' ' + result.error;
+      }
     } catch (e) {
+      if (request !== listRequest) return;
+      listingFailed = true;
+      lists = [];
       err = String(e);
     } finally {
-      loading = false;
+      if (request === listRequest) loading = false;
     }
+  }
+
+  function renameQueuedTracks({ provider, moves }: PlaylistRename) {
+    if (!moves.length) return;
+    const objects = new Map(moves);
+    const [from, to] = moves[0];
+    let changed = false;
+    for (const track of [...player.queue, player.current]) {
+      if (!track || track.provider !== provider) continue;
+      const next = provider === 'webdav' && track.id.startsWith(from)
+        ? to + track.id.slice(from.length)
+        : objects.get(track.id);
+      if (!next) continue;
+      track.id = next;
+      changed = true;
+    }
+    if (changed) persistPlayback(true);
   }
 
   onMount(loadList);
@@ -167,7 +206,7 @@
   });
 
   function canManage(name: string, root = false) {
-    return name !== FAVORITES && !root;
+    return !listingFailed && name !== FAVORITES && !root;
   }
 
   // ---- 弹窗 ----
@@ -225,11 +264,14 @@
       dialogBusy = true;
       const oldName = dialog.name;
       try {
-        const next = await api.s3PlaylistRename(oldName, name);
+        const report = await api.playlistRenameReport(oldName, name);
+        renameQueuedTracks(report);
+        await refreshLocalFolders().catch((e) => showToast(String(e)));
         dialog = null;
-        if (current === oldName) await openPlaylist(next);
+        if (current === oldName) await openPlaylist(report.error ? oldName : report.name);
         await loadList();
-        showToast(t('歌单已重命名'));
+        if (report.error) err = report.error;
+        else showToast(t('歌单已重命名'));
       } catch (e) {
         dialogErr = String(e);
       } finally {
@@ -334,7 +376,7 @@
         >
           <HugeiconsIcon icon={icons.refresh} size={ICON_SIZE.inline} />
         </button>
-        <button class="primary btn-ico" onclick={openCreate} disabled={!appCfg.s3Enabled}>
+        <button class="primary btn-ico" onclick={openCreate} disabled={!appCfg.s3Enabled || listingFailed}>
           <HugeiconsIcon icon={icons.plus} size={ICON_SIZE.inline} />
           {t('新建歌单')}
         </button>
@@ -353,7 +395,7 @@
         <p>{t('网盘还没有启用')}</p>
         <button class="primary btn-ico" onclick={() => go({ name: 'settings' })}>{t('去启用')}</button>
       </div>
-    {:else if lists.length === 0 && !loading}
+    {:else if lists.length === 0 && !loading && !listingFailed}
       <div class="empty">
         <div class="big" aria-hidden="true">
           <HugeiconsIcon icon={icons.cloud} size={ICON_SIZE.empty} />

@@ -264,6 +264,20 @@ export interface Settings {
 }
 
 /** 网盘里的歌单（= 桶内按目录归类） */
+export interface PlaylistRename {
+  provider: 'webdav' | 's3';
+  name: string;
+  /** WebDAV 返回目录前缀对，S3 返回每个已移动音频的新旧 key。 */
+  moves: [string, string][];
+  error: string | null;
+}
+
+export interface PlaylistListing {
+  playlists: S3PlaylistInfo[];
+  /** 刷新失败时，playlists 只含上次成功保存的摘要，可能为空。 */
+  error: string | null;
+}
+
 export interface S3PlaylistInfo {
   name: string;
   count: number;

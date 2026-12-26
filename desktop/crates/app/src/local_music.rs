@@ -697,6 +697,65 @@ pub fn set_folder_track(
     folders(state)
 }
 
+fn favorite_path(folder: &Path, provider: &str, id: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let key = serde_json::json!([provider, id]);
+    folder.join(format!("{:x}.json", Sha256::digest(key.to_string())))
+}
+
+fn write_cloud_favorite(folder: &Path, track: &Track) -> Result<(), String> {
+    let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(io_error)?;
+    serde_json::to_writer(&mut temp, track).map_err(|err| err.to_string())?;
+    temp.persist(favorite_path(folder, &track.provider, &track.id))
+        .map_err(|err| io_error(err.error))?;
+    Ok(())
+}
+
+/// 目录 MOVE 改整个前缀，单对象移动只查对应的 JSON。先发布新引用，再移除旧引用。
+pub(super) fn rekey_favorites(
+    state: &AppState,
+    root: &Path,
+    provider: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), String> {
+    let _guard = state.music_lock.lock().unwrap();
+    let folder = root.join(FAVORITES);
+    if from == to || !real_dir(&folder) {
+        return Ok(());
+    }
+    let directory = from.ends_with('/');
+    let files = if directory {
+        children(&folder)?
+    } else {
+        vec![favorite_path(&folder, provider, from)]
+    };
+    for file in files {
+        if !real_file(&file) || !file.extension().is_some_and(|ext| ext == "json") {
+            continue;
+        }
+        let Ok(mut track) =
+            serde_json::from_slice::<Track>(&std::fs::read(&file).map_err(io_error)?)
+        else {
+            continue;
+        };
+        if track.provider != provider || favorite_path(&folder, provider, &track.id) != file {
+            continue;
+        }
+        let Some(suffix) = track.id.strip_prefix(from) else {
+            continue;
+        };
+        if !directory && !suffix.is_empty() {
+            continue;
+        }
+        track.id = format!("{to}{suffix}");
+        track.cover = None;
+        write_cloud_favorite(&folder, &track)?;
+        std::fs::remove_file(file).map_err(io_error)?;
+    }
+    Ok(())
+}
+
 pub fn set_favorite(state: &AppState, track: &Track, included: bool) -> Result<Vec<Folder>, String> {
     let _guard = state.music_lock.lock().unwrap();
     let root = root(state);
@@ -710,14 +769,10 @@ pub fn set_favorite(state: &AppState, track: &Track, included: bool) -> Result<V
     if track.provider == PROVIDER {
         write_link(&root, FAVORITES, &track.id, included)?;
     } else if is_cloud_provider(&track.provider) {
-        use sha2::{Digest, Sha256};
-        let key = serde_json::json!([track.provider, track.id]);
-        let file = folder.join(format!("{:x}.json", Sha256::digest(key.to_string())));
         if included {
-            let mut temp = tempfile::NamedTempFile::new_in(&folder).map_err(io_error)?;
-            serde_json::to_writer(&mut temp, track).map_err(|err| err.to_string())?;
-            temp.persist(file).map_err(|err| io_error(err.error))?;
+            write_cloud_favorite(&folder, track)?;
         } else {
+            let file = favorite_path(&folder, &track.provider, &track.id);
             match std::fs::remove_file(file) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {}

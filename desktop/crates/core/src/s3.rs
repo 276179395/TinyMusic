@@ -16,8 +16,9 @@ type HmacSha256 = Hmac<Sha256>;
 /// `client_max_body_size` 限制在 50MB，整包 PUT 会被 413 挡掉。
 const MULTIPART_THRESHOLD: usize = 24 * 1024 * 1024;
 
-/// 单个分片大小：留足余量，任何常见的 50MB 反代上限都不会碰到。
-const MULTIPART_PART_SIZE: usize = 16 * 1024 * 1024;
+// 非末片至少 5 MiB。只对数据 PUT 的 413 缩片，鉴权、签名和合并错误直接返回。
+const MIB: usize = 1024 * 1024;
+const PART_SIZES: [usize; 3] = [16 * MIB, 8 * MIB, 5 * MIB];
 
 /// 网盘配置（全部来自设置页）
 #[derive(Debug, Clone, Default)]
@@ -140,28 +141,49 @@ impl S3 {
         Ok((url, path))
     }
 
-    /// 写入一个对象。
-    ///
-    /// 大文件走分片上传（CreateMultipartUpload / UploadPart / CompleteMultipartUpload）：
-    /// 反向代理（openresty / nginx）常见配置把 `client_max_body_size` 卡在 50MB，
-    /// 整包 PUT 会直接被挡成 413。分片后单个请求只有 16MB。
+    /// 小对象先整包上传。代理拒收时只尝试比被拒请求更小的分片。
     pub async fn put_object(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<()> {
-        if body.len() > MULTIPART_THRESHOLD {
-            self.put_object_multipart(key, body, content_type).await
+        let (url, path) = self.object_path(key)?;
+        let mut sizes = PART_SIZES.into_iter().filter(|&size| size < body.len());
+        let mut part_size = if body.len() > MULTIPART_THRESHOLD {
+            sizes.next()
         } else {
-            self.put_object_single(key, &body, content_type).await
+            None
+        };
+        loop {
+            let result = match part_size {
+                None => {
+                    self.put_object_single(&url, &path, &body, content_type)
+                        .await
+                }
+                Some(size) => {
+                    self.put_object_multipart(&url, &path, &body, content_type, size)
+                        .await
+                }
+            };
+            if !matches!(result, Err(Error::PayloadTooLarge(_))) {
+                return result;
+            }
+            let Some(smaller) = sizes.next() else {
+                return result;
+            };
+            part_size = Some(smaller);
         }
     }
 
-    /// 整包 PUT（小文件：封面、歌词、收藏标记等）
-    async fn put_object_single(&self, key: &str, body: &[u8], content_type: &str) -> Result<()> {
-        let (url, path) = self.object_path(key)?;
+    async fn put_object_single(
+        &self,
+        url: &str,
+        path: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<()> {
         let payload_hash = sha256_hex(body);
-        let headers = self.sign("PUT", &path, "", &payload_hash, &[])?;
+        let headers = self.sign("PUT", path, "", &payload_hash, &[])?;
 
         let mut req = self
             .http
-            .put(&url)
+            .put(url)
             .header(reqwest::header::CONTENT_TYPE, content_type)
             .header(reqwest::header::CONTENT_LENGTH, body.len().to_string());
         for (k, v) in &headers {
@@ -173,32 +195,28 @@ impl S3 {
             .await
             .map_err(|e| Error::Http(format!("S3 上传请求失败：{}", e)))?;
         if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(upload_error(status, &text));
+            return Err(put_error(resp).await);
         }
         Ok(())
     }
 
-    /// 分片上传：初始化 → 逐段 PUT → 合并；任一步失败都 abort，避免留下孤儿分片
     async fn put_object_multipart(
         &self,
-        key: &str,
-        body: Vec<u8>,
+        url: &str,
+        path: &str,
+        body: &[u8],
         content_type: &str,
+        size: usize,
     ) -> Result<()> {
-        let (url, path) = self.object_path(key)?;
-        let upload_id = self.initiate_multipart(&url, &path, content_type).await?;
-        match self.upload_parts(&url, &path, &upload_id, &body).await {
-            Ok(parts) => {
-                self.complete_multipart(&url, &path, &upload_id, &parts)
-                    .await
-            }
-            Err(e) => {
-                let _ = self.abort_multipart(&url, &path, &upload_id).await;
-                Err(e)
-            }
+        let upload_id = self.initiate_multipart(url, path, content_type).await?;
+        let result = match self.upload_parts(url, path, &upload_id, body, size).await {
+            Ok(parts) => self.complete_multipart(url, path, &upload_id, &parts).await,
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            let _ = self.abort_multipart(url, path, &upload_id).await;
         }
+        result
     }
 
     async fn initiate_multipart(
@@ -241,10 +259,11 @@ impl S3 {
         path: &str,
         upload_id: &str,
         body: &[u8],
+        size: usize,
     ) -> Result<Vec<(u32, String)>> {
         let encoded_id = uri_encode(upload_id, true);
         let mut parts = Vec::new();
-        for (idx, chunk) in body.chunks(MULTIPART_PART_SIZE).enumerate() {
+        for (idx, chunk) in body.chunks(size).enumerate() {
             let number = (idx + 1) as u32;
             let query = format!("partNumber={}&uploadId={}", number, encoded_id);
             let payload_hash = sha256_hex(chunk);
@@ -261,10 +280,8 @@ impl S3 {
                 .send()
                 .await
                 .map_err(|e| Error::Http(format!("S3 分片 {} 上传失败：{}", number, e)))?;
-            let status = resp.status().as_u16();
-            if !(200..300).contains(&status) {
-                let text = resp.text().await.unwrap_or_default();
-                return Err(upload_error(status, &text));
+            if !resp.status().is_success() {
+                return Err(put_error(resp).await);
             }
             let etag = resp
                 .headers()
@@ -302,9 +319,14 @@ impl S3 {
             .await
             .map_err(|e| Error::Http(format!("S3 分片合并失败：{}", e)))?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        // S3 允许在 200 响应里返回错误 XML
-        if !(200..300).contains(&status) || text.contains("<Error>") {
+        let text = resp.text().await?;
+        // S3 允许在 200 响应里返回错误 XML。移动会在上传成功后删除源对象，
+        // 所以代理返回 HTML 或响应被截断时也不能当成成功。
+        #[derive(serde::Deserialize)]
+        enum Completion {
+            CompleteMultipartUploadResult {},
+        }
+        if !(200..300).contains(&status) || quick_xml::de::from_str::<Completion>(&text).is_err() {
             return Err(upload_error(status, &text));
         }
         Ok(())
@@ -376,11 +398,14 @@ impl S3 {
             let (keys, next) = self.list_keys_page(prefix, token.as_deref()).await?;
             out.extend(keys);
             match next {
+                Some(t) if token.as_ref() == Some(&t) => {
+                    return Err(Error::Parse("S3 分页标记重复".into()))
+                }
                 Some(t) => token = Some(t),
-                None => break,
+                None => return Ok(out),
             }
         }
-        Ok(out)
+        Err(Error::Parse("S3 列表超出分页上限".into()))
     }
 
     async fn list_keys_page(
@@ -439,16 +464,7 @@ impl S3 {
                 status, brief
             )));
         }
-        let body = resp.text().await?;
-        let truncated = extract_tag(&body, "IsTruncated")
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let next = if truncated {
-            extract_tag(&body, "NextContinuationToken")
-        } else {
-            None
-        };
-        Ok((parse_keys(&body), next))
+        parse_listing(&resp.text().await?)
     }
 
     /// 连通性测试：能列出对象就算通过
@@ -685,19 +701,20 @@ fn complete_multipart_body(parts: &[(u32, String)]) -> String {
     xml
 }
 
-/// 上传失败时的报错：413 单独给出可操作的提示
+/// 仅数据 PUT 被拒才有缩片的意义。初始化、合并失败应直接返回。
+async fn put_error(response: reqwest::Response) -> Error {
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if status == 413 {
+        Error::PayloadTooLarge(body.chars().take(240).collect())
+    } else {
+        upload_error(status, &body)
+    }
+}
+
 fn upload_error(status: u16, body: &str) -> Error {
     let brief: String = body.chars().take(240).collect();
-    if status == 413 {
-        Error::Http(format!(
-            "S3 上传失败（HTTP 413）：请求体超过服务器上限。前面若有 nginx/openresty，\
-             把 client_max_body_size 调大（本端已按 {}MB 分片）。响应：{}",
-            MULTIPART_PART_SIZE / 1024 / 1024,
-            brief
-        ))
-    } else {
-        Error::Http(format!("S3 上传失败（HTTP {}）：{}", status, brief))
-    }
+    Error::Http(format!("S3 上传失败（HTTP {}）：{}", status, brief))
 }
 
 /// AWS 风格 percent-encoding：只保留 unreserved 字符（`/` 按需保留）
@@ -765,22 +782,41 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// 从 ListObjectsV2 的 XML 里抠出 `<Key>`
-fn parse_keys(xml: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find("<Key>") {
-        let after = &rest[start + 5..];
-        let Some(end) = after.find("</Key>") else {
-            break;
-        };
-        out.push(xml_unescape(&after[..end]));
-        rest = &after[end + 6..];
+/// 先完整解析 XML，再使用这一页。登录页、截断响应和缺少翻页标记都不能当作空桶。
+fn parse_listing(xml: &str) -> Result<(Vec<String>, Option<String>)> {
+    #[derive(serde::Deserialize)]
+    enum Listing {
+        ListBucketResult {
+            #[serde(rename = "Contents", default)]
+            objects: Vec<Object>,
+            #[serde(rename = "IsTruncated", default)]
+            truncated: bool,
+            #[serde(rename = "NextContinuationToken")]
+            next: Option<String>,
+        },
     }
-    out
+    #[derive(serde::Deserialize)]
+    struct Object {
+        #[serde(rename = "Key")]
+        key: String,
+    }
+    let Listing::ListBucketResult {
+        objects,
+        truncated,
+        next,
+    } = quick_xml::de::from_str(xml)
+        .map_err(|e| Error::Parse(format!("S3 对象列表格式异常：{e}")))?;
+    let token = if truncated {
+        Some(
+            next.filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::Parse("S3 列表缺少下一页标记".into()))?,
+        )
+    } else {
+        None
+    };
+    Ok((objects.into_iter().map(|item| item.key).collect(), token))
 }
 
-/// 从 XML 里取一个标签的文本值（用于 IsTruncated / NextContinuationToken）
 fn extract_tag(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
@@ -840,9 +876,9 @@ mod tests {
 
     #[test]
     fn explains_413_as_proxy_limit() {
-        let err = upload_error(413, "<html>413</html>").to_string();
+        let err = Error::PayloadTooLarge("413".into()).to_string();
         assert!(err.contains("client_max_body_size"));
-        assert!(err.contains("16MB"));
+        assert!(err.contains("5 MiB"));
         let other = upload_error(403, "AccessDenied").to_string();
         assert!(other.contains("HTTP 403"));
         assert!(!other.contains("client_max_body_size"));
@@ -852,9 +888,10 @@ mod tests {
     fn parses_truncation_and_token() {
         let xml = r#"<ListBucketResult><IsTruncated>true</IsTruncated>
 <NextContinuationToken>1ueGcxLPRx/abc+def=</NextContinuationToken></ListBucketResult>"#;
-        assert_eq!(extract_tag(xml, "IsTruncated").as_deref(), Some("true"));
+        assert!(parse_listing("<html>login</html>").is_err());
+        assert!(parse_listing("<ListBucketResult><Contents>").is_err());
         assert_eq!(
-            extract_tag(xml, "NextContinuationToken").as_deref(),
+            parse_listing(xml).unwrap().1.as_deref(),
             Some("1ueGcxLPRx/abc+def=")
         );
         assert_eq!(extract_tag(xml, "Nope"), None);
@@ -864,7 +901,7 @@ mod tests {
     fn parses_listing_xml() {
         let xml = r#"<ListBucketResult><Contents><Key>a &amp; b.mp3</Key></Contents>
 <Contents><Key>TinyMusic/歌单/x.flac</Key></Contents></ListBucketResult>"#;
-        let keys = parse_keys(xml);
+        let (keys, _) = parse_listing(xml).unwrap();
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0], "a & b.mp3");
         assert_eq!(keys[1], "TinyMusic/歌单/x.flac");

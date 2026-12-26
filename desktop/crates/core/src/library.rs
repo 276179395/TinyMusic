@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::download::build_filename;
 use crate::model::{AudioFormat, Availability, Codec, LyricLine, Quality, Track};
@@ -41,7 +41,7 @@ pub fn rename_webdav_playlist_in_order(
     reorder_webdav_playlists(storage, &order)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct S3PlaylistInfo {
     pub name: String,
     pub count: u32,
@@ -116,9 +116,7 @@ pub fn is_playlist_folder(name: &str, entries: &[String]) -> bool {
     })
 }
 
-/// 本地记录的歌单 + 网盘上的目录，并统计曲目数。
-///
-/// 列不到桶（离线 / 配置错误）时只返回本地记录，不把列表清空。
+/// 只列出网盘实际存在的歌单，本地记录用于排序。读取失败由调用方决定是否展示缓存。
 pub async fn list_s3_playlists(
     client: &CloudLibrary,
     storage: &Storage,
@@ -129,7 +127,7 @@ pub async fn list_s3_playlists(
     } else {
         webdav_playlist_order(storage)
     };
-    let mut names = if is_s3 { order.clone() } else { Vec::new() };
+    let mut names = Vec::new();
 
     let mut folders: HashMap<String, Vec<String>> = HashMap::new();
     let mut root_keys: Vec<String> = Vec::new();
@@ -139,54 +137,51 @@ pub async fn list_s3_playlists(
     } else {
         format!("{}/", prefix)
     };
-    let keys = client.list_playlist_keys(&scope).await;
-    if !is_s3 {
-        if let Err(error) = &keys {
-            return Err(error.to_string());
+    let keys = client
+        .list_playlist_keys(&scope)
+        .await
+        .map_err(|e| e.to_string())?;
+    for key in &keys {
+        if is_root_key(key, &prefix) {
+            root_keys.push(key.clone());
         }
-    }
-    if let Ok(keys) = keys {
-        for key in &keys {
-            if is_root_key(key, &prefix) {
-                root_keys.push(key.clone());
-            }
-            let Some(rest) = key_under_prefix(key, &prefix) else {
-                continue;
-            };
-            let Some((folder, _)) = rest.split_once('/') else {
-                continue;
-            };
-            folders
-                .entry(folder.to_string())
-                .or_default()
-                .push(key.clone());
-        }
-        let mut remote_names = if is_s3 {
-            playlists_from_keys(&keys, &prefix)
-        } else {
-            folders.keys().cloned().collect()
+        let Some(rest) = key_under_prefix(key, &prefix) else {
+            continue;
         };
-        remote_names.sort();
-        for name in remote_names {
-            let Some(entries) = folders.get(&name) else {
-                continue;
-            };
-                let directory = !is_s3 && !name.starts_with('.') && entries.contains(&format!("{scope}{name}/"));
-                if !directory && !is_playlist_folder(&name, entries) {
-                continue;
-            }
-            if !names.iter().any(|n| n == &name) {
-                if is_s3 {
-                    let _ = storage.save_s3_playlist(&name);
-                }
-                names.push(name);
-            }
+        let Some((folder, _)) = rest.split_once('/') else {
+            continue;
+        };
+        folders
+            .entry(folder.to_string())
+            .or_default()
+            .push(key.clone());
+    }
+    let mut remote_names = if is_s3 {
+        playlists_from_keys(&keys, &prefix)
+    } else {
+        folders.keys().cloned().collect()
+    };
+    remote_names.sort();
+    for name in remote_names {
+        let Some(entries) = folders.get(&name) else {
+            continue;
+        };
+        let directory =
+            !is_s3 && !name.starts_with('.') && entries.contains(&format!("{scope}{name}/"));
+        if !directory && !is_playlist_folder(&name, entries) {
+            continue;
         }
+        if is_s3 && !order.contains(&name) {
+            let _ = storage.save_s3_playlist(&name);
+        }
+        names.push(name);
     }
-
-    if !is_s3 {
-        names.sort_by_key(|name| order.iter().position(|saved| saved == name).unwrap_or(usize::MAX));
-    }
+    names.sort_by_key(|name| {
+        order
+            .iter()
+            .position(|saved| saved == name)
+            .unwrap_or(usize::MAX)
+    });
     let mut out = Vec::with_capacity(names.len());
     for name in names {
         let mut count = 0u32;
@@ -492,18 +487,21 @@ pub async fn create_s3_playlist(
     name: &str,
 ) -> Result<String, String> {
     let name = sanitize_playlist_name(name)?;
-    let existing = storage.list_s3_playlists().map_err(|e| e.to_string())?;
-    if existing.iter().any(|n| n == &name) {
+    let folder = client.playlist_prefix(&name);
+    if !client
+        .list_keys(&folder)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
         return Err(format!("已经有叫「{name}」的歌单了"));
     }
-    storage.save_s3_playlist(&name).map_err(|e| e.to_string())?;
-    let key = format!(
-        "{}.keep",
-        playlist_prefix(&client.normalized_prefix(), &name)
-    );
-    let _ = client
+    let key = format!("{folder}.keep");
+    client
         .put_object(&key, Vec::new(), "application/octet-stream")
-        .await;
+        .await
+        .map_err(|error| error.to_string())?;
+    storage.save_s3_playlist(&name).map_err(|e| e.to_string())?;
     Ok(name)
 }
 
@@ -528,28 +526,66 @@ pub async fn rename_s3_playlist(
     old: &str,
     new: &str,
 ) -> Result<String, String> {
-    let old = sanitize_playlist_name(old)?;
+    rename_playlist(client, storage, old, new, |_, _| Ok(())).await
+}
+
+/// WebDAV 一次 MOVE 整个目录，S3 逐个搬动。只在远端操作成功后通知本地更新引用。
+pub async fn rename_playlist(
+    client: &CloudLibrary,
+    storage: &Storage,
+    old: &str,
+    new: &str,
+    mut moved: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<String, String> {
+    let old = match client {
+        CloudLibrary::S3(_) => sanitize_playlist_name(old)?,
+        CloudLibrary::WebDav(..) => old.to_owned(),
+    };
     let new = sanitize_playlist_name(new)?;
+    if old == FAVORITES_PLAYLIST || old == ROOT_PLAYLIST_LABEL {
+        return Err("保留歌单不能重命名".into());
+    }
     if old == new {
         return Ok(new);
     }
-    let existing = storage.list_s3_playlists().map_err(|e| e.to_string())?;
-    if existing.iter().any(|n| n == &new) {
+    let old_folder = client.playlist_prefix(&old);
+    let new_folder = client.playlist_prefix(&new);
+    if let CloudLibrary::WebDav(webdav, _) = client {
+        webdav
+            .rename_playlist(&old, &new)
+            .await
+            .map_err(|e| e.to_string())?;
+        moved(&old_folder, &new_folder)?;
+        rename_webdav_playlist_in_order(storage, &old, &new)?;
+        return Ok(new);
+    }
+    if !client
+        .list_keys(&new_folder)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
         return Err(format!("已经有叫「{new}」的歌单了"));
     }
-    let prefix = client.normalized_prefix();
-    let old_folder = playlist_prefix(&prefix, &old);
-    let new_folder = playlist_prefix(&prefix, &new);
     let keys = client
-        .list_keys(&old_folder)
+        .list_keys_all(&old_folder)
         .await
         .map_err(|e| e.to_string())?;
+    if keys.is_empty() {
+        return Err("源歌单已不存在，请刷新网盘".into());
+    }
     for key in keys {
-        let suffix = key.strip_prefix(&old_folder).unwrap_or(&key);
+        let suffix = key
+            .strip_prefix(&old_folder)
+            .ok_or("S3 返回了歌单以外的对象")?;
+        let target = format!("{new_folder}{suffix}");
         client
-            .move_object(&key, &format!("{new_folder}{suffix}"))
+            .move_object(&key, &target)
             .await
             .map_err(|e| format!("移动 {key} 失败：{e}"))?;
+        if is_audio_key(&key) {
+            moved(&key, &target)?;
+        }
     }
     storage
         .remove_s3_playlist(&old)
@@ -708,16 +744,6 @@ pub fn is_favorite_key(key: &str, prefix: &str) -> bool {
     key.starts_with(&favorites_folder(prefix))
 }
 
-/// 老版本把收藏写在网盘上的 favorites.json；现在只认「喜欢」目录，这里只用于迁移清理
-fn legacy_favorites_object_key(prefix: &str) -> String {
-    let p = prefix.trim().trim_matches('/');
-    if p.is_empty() {
-        "favorites.json".into()
-    } else {
-        format!("{}/favorites.json", p)
-    }
-}
-
 /// 收藏 = 在「喜欢」目录里放一份副本：目录本身是唯一真相，跨设备才看得见。
 ///
 /// 把 key 指向的音频连同同名歌词/封面复制进「喜欢」目录，返回副本的 key；
@@ -824,28 +850,31 @@ const FAVORITES_MIGRATED: &str = "s3_favorites_migrated_v1";
 /// 一次性迁移：把旧的收藏搬进「喜欢」目录。
 ///
 /// 以前收藏只写 favorites.json，歌单里删掉的歌 JSON 没同步，喜欢里就会留着一首点不开的歌。
-/// 这里把文件还在的复制进目录，已经删掉的直接丢掉；迁完把 favorites.json 删掉，之后只认目录。
+/// 这里把文件还在的复制进目录，已经删掉的直接丢掉；保留网盘上的原清单，避免影响其他客户端。
 async fn migrate_legacy_favorites(client: &CloudLibrary, storage: &Storage) -> Result<(), String> {
     let prefix = client.normalized_prefix();
-    let existing: HashSet<String> = client
-        .list_keys_all(&favorites_folder(&prefix))
+    let folder = favorites_folder(&prefix);
+    let mut existing: HashSet<String> = client
+        .list_keys_all(&folder)
         .await
         .map_err(|e| e.to_string())?
         .into_iter()
         .collect();
-    let local = storage.list_favorites().unwrap_or_default();
+    let local = storage.list_favorites().map_err(|e| e.to_string())?;
     for track in local.iter().filter(|t| t.provider == "s3") {
-        if is_favorite_key(&track.id, &prefix) || existing.contains(&track.id) {
+        let filename = track.id.rsplit('/').next().unwrap_or_default();
+        if is_favorite_key(&track.id, &prefix) || existing.contains(&format!("{folder}{filename}"))
+        {
             continue;
         }
         // 文件没了就丢掉这条收藏；网络/权限出错则整轮不算迁移完成，下次再试
-        copy_into_favorites_opt(client, &track.id).await?;
+        if let Some(target) = copy_into_favorites_opt(client, &track.id).await? {
+            existing.insert(target);
+        }
     }
-    let _ = client
-        .delete_object(&legacy_favorites_object_key(&prefix))
-        .await;
-    let _ = storage.meta_set(FAVORITES_MIGRATED, "1");
-    Ok(())
+    storage
+        .meta_set(FAVORITES_MIGRATED, "1")
+        .map_err(|e| e.to_string())
 }
 
 /// 同一首歌的判定键：歌名 + 歌手，去掉大小写和标点
@@ -867,9 +896,16 @@ pub fn favorite_dedupe_key(t: &Track) -> String {
 /// 从网盘拉取「喜欢」：只认「喜欢」目录里的实际音频，不再读也不写 favorites.json。
 ///
 /// 目录里有歌才算喜欢——歌单里删掉的歌不会因为 JSON 没同步而继续挂在喜欢里。
-pub async fn pull_favorites(client: &CloudLibrary, storage: &Storage) -> Result<Vec<Track>, String> {
-    if client.provider() == "s3" && storage.meta_get(FAVORITES_MIGRATED).is_none() {
-        let _ = migrate_legacy_favorites(client, storage).await;
+pub async fn pull_favorites(
+    client: &CloudLibrary,
+    storage: &Storage,
+) -> Result<Vec<Track>, String> {
+    if client.provider() == "s3"
+        && storage.meta_get(FAVORITES_MIGRATED).is_none()
+        && migrate_legacy_favorites(client, storage).await.is_err()
+    {
+        // 只读网盘仍可浏览，尚未迁移的本地旧记录留给下次重试。
+        return favorites_from_folder(client).await;
     }
     let folder = favorites_from_folder(client).await?;
     sync_favorites_cache(storage, client.provider(), &folder);
@@ -975,12 +1011,6 @@ mod tests {
         assert_eq!(favorites_folder(""), "喜欢/");
         assert!(is_favorite_key("TinyMusic/喜欢/a.mp3", "TinyMusic"));
         assert!(!is_favorite_key("TinyMusic/A/a.mp3", "TinyMusic"));
-        // 旧的 JSON 只用来迁移清理，不再是收藏本体
-        assert_eq!(
-            legacy_favorites_object_key("TinyMusic"),
-            "TinyMusic/favorites.json"
-        );
-        assert_eq!(legacy_favorites_object_key(""), "favorites.json");
     }
 
     #[test]

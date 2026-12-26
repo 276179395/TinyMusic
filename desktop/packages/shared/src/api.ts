@@ -4,7 +4,7 @@
 
 import type { ProgressCallback } from './transport';
 import { invoke, invokeTask, shellInvoke } from './transport';
-import type { LocalFolder, LocalMusicItem } from './types';
+import type { LocalFolder, LocalMusicItem, PlaylistListing, PlaylistRename } from './types';
 import type { Availability, Quality, Track, AudioFormat, QualityCapability, TrackQualities, TrackDetail, PlayerSource, PlaybackPrefetchStatus, DownloadRow, S3IntegrityIssue, S3IntegrityReport, S3FixProgress, FailedPartName, FailedPart, FailedDownload, Settings, S3PlaylistInfo, S3TrackRow, Progress } from './types';
 
 type ThemePackSource = { config: unknown; css: string; images: Record<string, string> };
@@ -117,9 +117,12 @@ export const api = {
 
   // ---- 网盘（S3） ----
   s3Test: () => invoke<string>('s3_test'),
+  playlistListing: () => invoke<PlaylistListing>('s3_playlist_listing'),
   s3Playlists: () => invoke<S3PlaylistInfo[]>('s3_playlists'),
   s3PlaylistCreate: (name: string) => invoke<string>('s3_playlist_create', { name }),
   s3PlaylistDelete: (name: string) => invoke<void>('s3_playlist_purge', { name }),
+  playlistRenameReport: (oldName: string, newName: string) =>
+    invoke<PlaylistRename>('s3_playlist_rename_report', { old: oldName, new: newName }),
   s3PlaylistRename: (oldName: string, newName: string) =>
     invoke<string>('s3_playlist_rename', { old: oldName, new: newName }),
   s3PlaylistTracks: (name: string, root = false) =>

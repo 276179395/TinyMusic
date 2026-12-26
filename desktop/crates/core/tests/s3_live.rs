@@ -172,7 +172,7 @@ async fn s3_favorites_follow_liked_folder() {
         .expect("put kept");
     // 文件已经被删掉、只在本地收藏里残留的一条
     let gone_key = format!("{folder}Gone{suffix} - Song{suffix}.mp3");
-    // 旧版本写出来的 favorites.json：迁移完应该被删掉
+    // 其他客户端仍可能使用 favorites.json，迁移不能修改原文
     s3.put_object("TinyMusic/favorites.json", b"[]".to_vec(), "application/json")
         .await
         .expect("put legacy json");
@@ -228,9 +228,10 @@ async fn s3_favorites_follow_liked_folder() {
         !local.iter().any(|t| t.id == gone_key),
         "本地缓存要跟目录对齐"
     );
-    assert!(
-        !s3.get_object("TinyMusic/favorites.json").await.unwrap().is_some(),
-        "迁移后不再留着 favorites.json"
+    assert_eq!(
+        s3.get_object("TinyMusic/favorites.json").await.unwrap().as_deref(),
+        Some(b"[]".as_slice()),
+        "旧清单必须原样保留"
     );
 
     // 2) 取消喜欢只删「喜欢」里的副本，歌单里的原文件不动

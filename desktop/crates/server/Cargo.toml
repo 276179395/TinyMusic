@@ -16,3 +16,6 @@ serde_json = "1"
 [[bin]]
 name = "tm-server"
 path = "src/main.rs"
+
+[dev-dependencies]
+tempfile = "3"

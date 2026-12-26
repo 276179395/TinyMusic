@@ -485,6 +485,7 @@ where
                 if matches!(
                     e,
                     CoreError::Unavailable | CoreError::Unsupported(_) | CoreError::Cancelled
+                        | CoreError::PayloadTooLarge(_)
                 ) {
                     return Err(e.to_string());
                 }
@@ -2004,14 +2005,68 @@ pub use tinymusic_core::library::{
 };
 
 pub async fn s3_playlists(state: &AppState) -> Result<Vec<S3PlaylistInfo>, String> {
-    match s3_client(state) {
-        Ok(client) => tinymusic_core::library::list_s3_playlists(&client, &state.storage).await,
-        Err(error) if state.settings_snapshot().webdav_enabled => Err(error),
-        Err(_) => state.storage.list_s3_playlists()
-            .map(|names| names.into_iter().map(|name| S3PlaylistInfo {
-                name, count: 0, cover: None, root: false,
-            }).collect())
-            .map_err(|e| e.to_string()),
+    let client = s3_client(state)?;
+    tinymusic_core::library::list_s3_playlists(&client, &state.storage).await
+}
+
+#[derive(Serialize)]
+pub struct PlaylistListing {
+    pub playlists: Vec<S3PlaylistInfo>,
+    pub error: Option<String>,
+}
+
+/// 仅网盘浏览页使用缓存。写操作和下载目标选择仍要求实时结果。
+pub async fn playlist_listing(state: &AppState) -> Result<PlaylistListing, String> {
+    use sha2::{Digest, Sha256};
+    let client = s3_client(state)?;
+    let cache_key = match &client {
+        CloudLibrary::S3(s3) => {
+            let cfg = s3.config();
+            let scope = serde_json::json!([
+                cfg.endpoint,
+                cfg.bucket,
+                cfg.region,
+                s3.normalized_prefix(),
+                cfg.access_key,
+                cfg.path_style
+            ]);
+            format!("s3_listing_v1_{:x}", Sha256::digest(scope.to_string()))
+        }
+        CloudLibrary::WebDav(..) => {
+            return tinymusic_core::library::list_s3_playlists(&client, &state.storage)
+                .await
+                .map(|playlists| PlaylistListing {
+                    playlists,
+                    error: None,
+                })
+        }
+    };
+    match tinymusic_core::library::list_s3_playlists(&client, &state.storage).await {
+        Ok(playlists) => {
+            // 封面是临时签名 URL，不持久化。
+            let mut snapshot = playlists.clone();
+            for item in &mut snapshot {
+                item.cover = None;
+            }
+            if let Ok(value) = serde_json::to_string(&snapshot) {
+                let _ = state.storage.meta_set(&cache_key, &value);
+            }
+            Ok(PlaylistListing {
+                playlists,
+                error: None,
+            })
+        }
+        Err(error) => {
+            let playlists = state
+                .storage
+                .meta_get(&cache_key)
+                .and_then(|value| serde_json::from_str(&value).ok())
+                .unwrap_or_default();
+            Ok(PlaylistListing {
+                playlists,
+                error: Some(error),
+            })
+        }
     }
 }
 
@@ -2032,7 +2087,7 @@ pub async fn s3_playlist_purge(state: &AppState, name: String) -> Result<(), Str
         CloudLibrary::S3(_) => sanitize_playlist_name(&name)?,
     };
     if name == FAVORITES_PLAYLIST {
-        return Err("「喜欢」由红心管理，不能在这里删除".into());
+        return Err("网盘「喜欢」是保留目录，不能在这里删除".into());
     }
     if name == ROOT_PLAYLIST_LABEL {
         return Err("「未分类」是根目录，不能整组删除".into());
@@ -2055,68 +2110,60 @@ pub async fn s3_playlist_purge(state: &AppState, name: String) -> Result<(), Str
 }
 
 
-/// 重命名歌单：按前缀把对象一个个搬到新目录
+#[derive(Serialize)]
+pub struct PlaylistRename {
+    pub provider: &'static str,
+    pub name: String,
+    /// WebDAV 为一对目录前缀，S3 为已经成功移动的音频对象。
+    pub moves: Vec<(String, String)>,
+    pub error: Option<String>,
+}
+
+pub async fn playlist_rename_report(
+    state: &AppState,
+    old: String,
+    new: String,
+) -> Result<PlaylistRename, String> {
+    let settings = state.settings_snapshot();
+    let root = PathBuf::from(&settings.music_dir);
+    let client = cloud_client_for_settings(state, settings)?;
+    let mut moves = Vec::new();
+    let result = tinymusic_core::library::rename_playlist(
+        &client,
+        &state.storage,
+        &old,
+        &new,
+        |from, to| {
+            moves.push((from.to_owned(), to.to_owned()));
+            local_music::rekey_favorites(state, &root, client.provider(), from, to)
+                .map_err(|e| format!("网盘已移动「{from}」，更新本地喜欢失败：{e}"))
+        },
+    )
+    .await;
+    let (name, error) = match result {
+        Ok(name) => (name, None),
+        Err(error) if moves.is_empty() => return Err(error),
+        Err(error) => (new, Some(error)),
+    };
+    Ok(PlaylistRename {
+        provider: client.provider(),
+        name,
+        moves,
+        error,
+    })
+}
+
 pub async fn s3_playlist_rename(
     state: &AppState,
     old: String,
     new: String,
 ) -> Result<String, String> {
-    let client = s3_client(state)?;
-    let (old, new) = match &client {
-        CloudLibrary::WebDav(..) => (old, sanitize_playlist_name(&new)?),
-        CloudLibrary::S3(_) => (sanitize_playlist_name(&old)?, sanitize_playlist_name(&new)?),
-    };
-    if old == FAVORITES_PLAYLIST {
-        return Err("「喜欢」不能重命名".into());
+    let report = playlist_rename_report(state, old, new).await?;
+    match report.error {
+        Some(error) => Err(error),
+        None => Ok(report.name),
     }
-    if new == FAVORITES_PLAYLIST {
-        return Err("「喜欢」是保留名".into());
-    }
-    if new == ROOT_PLAYLIST_LABEL {
-        return Err(format!("「{}」是根目录专用名", ROOT_PLAYLIST_LABEL));
-    }
-    if old == new {
-        return Ok(new);
-    }
-    if let CloudLibrary::WebDav(webdav, _) = &client {
-        webdav.rename_playlist(&old, &new).await.map_err(|error| error.to_string())?;
-        tinymusic_core::library::rename_webdav_playlist_in_order(&state.storage, &old, &new)?;
-        return Ok(new);
-    }
-    let existing = state
-        .storage
-        .list_s3_playlists()
-        .map_err(|e| e.to_string())?;
-    if existing.iter().any(|p| p == &new) {
-        return Err(format!("已经有叫「{}」的歌单了", new));
-    }
-
-    let prefix = client.normalized_prefix();
-    let old_folder = playlist_prefix(&prefix, &old);
-    let new_folder = playlist_prefix(&prefix, &new);
-    let keys = client
-        .list_keys(&old_folder)
-        .await
-        .map_err(|e| e.to_string())?;
-    for key in keys {
-        let suffix = key.strip_prefix(&old_folder).unwrap_or(&key);
-        client
-            .move_object(&key, &format!("{}{}", new_folder, suffix))
-            .await
-            .map_err(|e| format!("移动 {} 失败：{}", key, e))?;
-    }
-
-    state
-        .storage
-        .remove_s3_playlist(&old)
-        .map_err(|e| e.to_string())?;
-    state
-        .storage
-        .save_s3_playlist(&new)
-        .map_err(|e| e.to_string())?;
-    Ok(new)
 }
-
 
 /// 现签一个网盘曲目的封面直链。
 ///
@@ -2197,22 +2244,8 @@ pub async fn s3_playlist_create(state: &AppState, name: String) -> Result<String
         client.create_playlist(&name).await.map_err(|error| error.to_string())?;
         return Ok(name);
     }
-    state
-        .storage
-        .save_s3_playlist(&name)
-        .map_err(|e| e.to_string())?;
-    // 对象存储没有真目录：写一个 0 字节标记，别的设备连同一个桶时也能发现空歌单。
-    // 失败不影响本地创建。
-    if let Ok(client) = s3_client(&state) {
-        let key = format!(
-            "{}.keep",
-            playlist_prefix(&client.normalized_prefix(), &name)
-        );
-        let _ = client
-            .put_object(&key, Vec::new(), "application/octet-stream")
-            .await;
-    }
-    Ok(name)
+    let client = s3_client(state)?;
+    tinymusic_core::library::create_s3_playlist(&client, &state.storage, &name).await
 }
 
 

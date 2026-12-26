@@ -356,12 +356,15 @@ pub async fn dispatch(
             let out = s3_test(state).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
-        "s3_playlists" => {
+        "s3_playlists" | "s3_playlist_listing" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
             let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            if cmd == "s3_playlist_listing" {
+                return serde_json::to_value(playlist_listing(state).await?).map_err(|e| e.to_string());
+            }
             let out = s3_playlists(state).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -386,7 +389,7 @@ pub async fn dispatch(
             let out = s3_playlist_purge(state, a.name).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
-        "s3_playlist_rename" => {
+        "s3_playlist_rename" | "s3_playlist_rename_report" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {
@@ -394,6 +397,10 @@ pub async fn dispatch(
                 new: String,
             }
             let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            if cmd == "s3_playlist_rename_report" {
+                let out = playlist_rename_report(state, a.old, a.new).await?;
+                return serde_json::to_value(out).map_err(|e| e.to_string());
+            }
             let out = s3_playlist_rename(state, a.old, a.new).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }

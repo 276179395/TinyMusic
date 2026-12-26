@@ -81,10 +81,7 @@ export const browse: Record<string, string> = {
   '、': ', ',
 
   // ---- 喜欢 ----
-  '喜欢存在网盘里': 'Favorites live in Cloud',
   '还没有喜欢的歌曲': 'No favorites yet',
-  '点歌曲右边的红心，会自动收藏并下载到网盘':
-    'Click the heart next to a track to save it and download it to Cloud',
 
   // ---- 音频 / 歌词 / 封面（下载失败、完整性检查共用） ----
   '音频': 'Audio',
@@ -92,6 +89,9 @@ export const browse: Record<string, string> = {
   '封面': 'Cover',
 
   // ---- 网盘 ----
+  '请检查网盘凭据和访问权限。': 'Check your cloud credentials and permissions. ',
+  '网盘刷新失败。': 'Cloud refresh failed. ',
+  '正在显示上次成功读取的歌单和数量。': 'Showing the last known playlists and track counts.',
   '新建歌单': 'New playlist',
   '已新建歌单': 'Playlist created',
   '歌单已重命名': 'Playlist renamed',
