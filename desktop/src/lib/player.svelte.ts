@@ -1,4 +1,5 @@
 import { isCloudProvider } from './config.svelte';
+import { prefetchGuardTimes } from '@tinymusic/shared/player/stall';
 import { ask } from '@tauri-apps/plugin-dialog';
 import {
   nextIndexManual,
@@ -172,14 +173,8 @@ async function watchPrefetch(track: Track, token: number, run: number) {
     if (token !== playToken || run !== prefetchRun || !sameTrack(player.current, track)) return;
     player.prefetch = status;
     if (status.state === 'done') {
-      const declared = status.declared_duration_sec;
-      const effective = status.effective_duration_sec;
-      if (
-        declared !== null &&
-        effective !== null &&
-        effective >= 5 &&
-        declared - effective > 2
-      ) {
+      const effective = prefetchGuardTimes(status, player.duration).effectiveEndSec;
+      if (effective !== null) {
         const key = `${track.provider}:${track.id}`;
         if (reportedPrefetch !== key) {
           reportedPrefetch = key;
@@ -221,16 +216,10 @@ async function watchPrefetch(track: Track, token: number, run: number) {
 }
 
 function schedulePrefetch(track: Track, token: number, via: string, run: number) {
+  if (via !== 'local' && via !== 'cache') return;
   setTimeout(() => {
     if (token !== playToken || run !== prefetchRun || !sameTrack(player.current, track)) return;
-    if (track.provider === 'local' || via === 'local' || via === 'cache') {
-      void watchPrefetch(track, token, run);
-    } else if (
-      isCloudProvider(via) &&
-      (player.status === 'playing' || player.status === 'buffering')
-    ) {
-      queuePlaybackCache(track);
-    }
+    void watchPrefetch(track, token, run);
   }, 2000);
 }
 
@@ -304,8 +293,7 @@ export async function fallbackFromLossless(): Promise<boolean> {
   if (player.quality !== 'lossless') return false;
   const choice = currentQualityChoices().find((c) => c.value === 'super');
   if (!choice || choice.disabled) return false;
-  await setQuality('super');
-  return player.quality === 'super';
+  return setQuality('super');
 }
 
 function setStatus(s: PlayStatus) {
@@ -367,10 +355,11 @@ interface PlaybackRecordV1 {
 }
 
 const PLAYBACK_KEY = 'playback';
+const POSITION_KEY = 'playback.position';
 const PLAYBACK_QUEUE_MAX = 500;
 let lastPersistAt = 0;
 /** 流加载完成后需要跳到的位置；由 App 在 loadedmetadata 里取走 */
-let pendingSeek: number | null = null;
+let pendingSeek: { seconds: number; autoplay: boolean } | null = null;
 
 function isTrack(x: unknown): x is Track {
   const t = x as Track;
@@ -395,6 +384,14 @@ function restorePlayback() {
 
     const duration = Number(rec.duration) || queue[index].duration_sec || 0;
     let progress = Math.max(0, Number(rec.progress) || 0);
+    const position = readLS(POSITION_KEY);
+    if (position) {
+      try {
+        const saved = JSON.parse(position);
+        if (saved.provider === current.provider && saved.id === current.id && saved.at > (rec.at ?? 0)
+          && Number.isFinite(saved.progress)) progress = Math.max(0, saved.progress);
+      } catch { /* 独立进度损坏时仍恢复队列 */ }
+    }
     // 上次关在结尾附近时，从 0 开始，避免一按播放就结束
     if (duration > 0 && progress > duration - 2) progress = 0;
     if (duration > 0) progress = Math.min(progress, duration);
@@ -414,7 +411,7 @@ function restorePlayback() {
 }
 
 /**
- * 保存播放记录。默认节流 3 秒；pause / 切歌 / 页面隐藏时传 force。
+ * 保存播放记录。平时只写进度，节流 2 秒；pause / 切歌 / 页面隐藏时传 force。
  * 只存当前曲目、队列、进度和时长，音量/音质/随机/循环各自已有持久化。
  */
 export function persistPlayback(force = false) {
@@ -423,7 +420,13 @@ export function persistPlayback(force = false) {
   if (!force && now - lastPersistAt < 2000) return;
   lastPersistAt = now;
 
-  let queue = player.queue.length ? player.queue.slice() : [player.current];
+  if (!force) {
+    const { provider, id } = player.current;
+    writeLS(POSITION_KEY, JSON.stringify({ provider, id, progress: player.progress, at: now }));
+    return;
+  }
+
+  let queue = player.queue.length ? player.queue : [player.current];
   let index = player.index;
   if (index < 0 || index >= queue.length) {
     index = queue.findIndex((t) => sameTrack(t, player.current));
@@ -456,6 +459,7 @@ export function persistPlayback(force = false) {
 export function clearPersistedPlayback() {
   try {
     localStorage.removeItem(PLAYBACK_KEY);
+    localStorage.removeItem(POSITION_KEY);
     lastPersistAt = 0;
   } catch {
     /* ignore */
@@ -463,14 +467,21 @@ export function clearPersistedPlayback() {
 }
 
 /** App 在 audio.loadedmetadata 里取走待恢复的进度，执行 seek + play */
-export function consumePendingSeek(): number | null {
+export function consumePendingSeek() {
   const s = pendingSeek;
   pendingSeek = null;
   return s;
 }
 
-export function clearPendingSeek() {
+/** 让超时后才返回的请求、媒体事件和待执行的 seek 一起失效。 */
+export function failPlayback(message: string) {
+  playToken++;
   pendingSeek = null;
+  player.src = '';
+  player.error = message;
+  setStatus('error');
+  listener?.('pause');
+  persistPlayback(true);
 }
 
 restorePlayback();
@@ -537,56 +548,22 @@ export function cycleRepeat() {
 }
 
 /** 切换音质：持久化 + 若正在播放则按新音质重新取流（保持进度）。 */
-export async function setQuality(q: Quality) {
+export async function setQuality(q: Quality): Promise<boolean> {
   const choice = currentQualityChoices().find((c) => c.value === q);
-  if (!choice || choice.disabled) return;
+  if (!choice || choice.disabled) return false;
 
+  const token = playToken;
   try {
     await api.qualitySet(q);
   } catch (e) {
-    player.error = String(e);
-    return;
+    if (token === playToken) player.error = String(e);
+    return false;
   }
   player.quality = q;
-
-  const t = player.current;
-  if (!t) return;
-  const at = player.progress;
-  const wasPlaying = player.status === 'playing' || player.status === 'buffering';
-  try {
-    setStatus('loading');
-    const src = await api.playerOpen(t, q, false);
-    applySource(src);
-    listener?.('load');
-    setTimeout(() => {
-      listener?.('seek', at);
-      if (wasPlaying) {
-        listener?.('play');
-      } else {
-        setStatus('paused');
-      }
-    }, 260);
-    player.error = '';
-  } catch {
-    // 缓存里可能是过期直链，强制刷新再试一次
-    try {
-      const src = await api.playerOpen(t, q, true);
-      applySource(src);
-      listener?.('load');
-      setTimeout(() => {
-        listener?.('seek', at);
-        if (wasPlaying) {
-          listener?.('play');
-        } else {
-          setStatus('paused');
-        }
-      }, 260);
-      player.error = '';
-    } catch (e2) {
-      player.error = String(e2);
-      setStatus('error');
-    }
-  }
+  if (token !== playToken || !player.current) return false;
+  const autoplay = player.playing || player.loading;
+  await startAt(player.index, { fromSec: player.progress, autoplay });
+  return token + 1 === playToken && !player.error;
 }
 
 function markUnavailable(track: Track) {
@@ -645,11 +622,15 @@ let recoveredKey = '';
  * 从队列第 i 首开始；fromSec > 0 用于恢复上次进度（等 metadata 后再 seek + play）。
  * `force` 跳过 resolve 缓存，`retry` 表示这是「直链过期后的一次自动重试」。
  */
-async function startAt(i: number, fromSec = 0, force = false, retry = false) {
+async function startAt(i: number, {
+  fromSec = 0, force = false, retry = false, autoplay = true, allowLocal = !retry,
+}: { fromSec?: number; force?: boolean; retry?: boolean; autoplay?: boolean; allowLocal?: boolean } = {}) {
   const track = player.queue[i];
   if (!track) return;
   if (!retry) recoveredKey = '';
   const token = ++playToken;
+  pendingSeek = null;
+  listener?.('pause');
   const resume = fromSec > 0;
   player.index = i;
   player.current = track;
@@ -671,12 +652,10 @@ async function startAt(i: number, fromSec = 0, force = false, retry = false) {
 
   try {
     let src: PlayerSource;
-    // 重试时不再优先本地文件：上一次就是它坏了才走到这里的
-    const allowLocal = !retry;
     try {
       src = await api.playerOpen(track, player.quality, force, allowLocal);
     } catch (error) {
-      if (isMissingLocalFileError(error)) throw error;
+      if (token !== playToken || isMissingLocalFileError(error) || track.provider === 'local' || force) throw error;
       // 直链可能是缓存里的过期地址，强制刷新一次
       src = await api.playerOpen(track, player.quality, true, allowLocal);
     }
@@ -684,9 +663,9 @@ async function startAt(i: number, fromSec = 0, force = false, retry = false) {
     applySource(src);
     schedulePrefetch(track, token, src.via, prefetchRunAtStart);
     void refreshTrackCover(track, src.via === 'local' || src.via === 'cache');
-    pendingSeek = resume ? fromSec : null;
+    pendingSeek = resume || !autoplay ? { seconds: fromSec, autoplay } : null;
     listener?.('load');
-    if (resume) {
+    if (pendingSeek) {
       // App 的 loadedmetadata 会取走 pendingSeek：先 seek 到上次位置，再播放
       return;
     }
@@ -718,13 +697,16 @@ async function startAt(i: number, fromSec = 0, force = false, retry = false) {
  * 音频元素报错时的兜底：丢掉旧直链，换一条新的，从当前进度继续。
  * 同一首只自动重试一次，第二次失败就把错误如实显示出来。
  */
-export async function recoverSource(): Promise<boolean> {
+export function recoverSource(reason: 'error' | 'stall' = 'error') {
   const track = player.current;
   if (!track) return false;
   const key = `${track.provider}:${track.id}`;
   if (recoveredKey === key) return false;
   recoveredKey = key;
-  await startAt(player.index >= 0 ? player.index : 0, player.progress, true, true);
+  // 卡顿时先重开本地副本；只有明确的媒体错误才跳过下载和缓存。
+  void startAt(Math.max(0, player.index), {
+    fromSec: player.progress, force: true, retry: true, allowLocal: reason === 'stall',
+  });
   return true;
 }
 
@@ -766,7 +748,7 @@ export function toggle() {
   if (!player.src) {
     // 出错后重试、或恢复了上次记录还没取流：从当前进度继续。
     // 这里强制跳过缓存 —— 上次登录时的直链多半已经过期了。
-    void startAt(player.index >= 0 ? player.index : 0, player.progress, true);
+    void startAt(Math.max(0, player.index), { fromSec: player.progress, force: true });
     return;
   }
   if (player.status === 'ended') {
@@ -878,6 +860,7 @@ export function removeAt(i: number) {
 export function clearQueue() {
   playToken++;
   prefetchRun++;
+  pendingSeek = null;
   listener?.('pause');
   player.queue = [];
   player.index = -1;
@@ -907,7 +890,7 @@ export function addToQueue(track: Track): boolean {
     return true;
   }
   player.queue.push(track);
-  persistPlayback();
+  persistPlayback(true);
   return true;
 }
 
@@ -926,7 +909,7 @@ export function playNext(track: Track) {
   );
   player.queue = result.queue;
   player.index = result.index;
-  persistPlayback();
+  persistPlayback(true);
 }
 
 /** 刚关掉播放列表的时间点：连点两下时，第二次不应该马上又把它打开 */
@@ -964,6 +947,7 @@ export function restoreVolume() {
 /** 拉取歌词（带内存缓存），播放时自动预取 */
 export async function loadLyrics(track: Track) {
   const key = `${track.provider}:${track.id}`;
+  const token = ++lyricToken;
   const cached = lyricCache.get(key);
   if (cached) {
     player.lyrics = cached;
@@ -971,7 +955,6 @@ export async function loadLyrics(track: Track) {
     player.lyricsLoading = false;
     return;
   }
-  const token = ++lyricToken;
   player.lyrics = [];
   player.lyricsError = '';
   player.lyricsLoading = true;

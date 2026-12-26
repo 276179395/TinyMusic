@@ -29,6 +29,7 @@ export const browse: Record<string, string> = {
   '找不到「{title}」的音频文件，可能已被移动或删除。是否删除歌曲条目？':
     'The audio file for “{title}” could not be found. It may have been moved or deleted. Remove this track entry?',
   '删除本地歌曲条目失败：{err}': 'Could not remove the local track entry: {err}',
+  '音频加载超时，可以点击重试。': 'Audio loading timed out. Click to retry.',
   '播放停滞，已尝试重新取流。可以点击重试。':
     'Playback stalled after retrying the stream. Click to try again.',
   '预读发现文件实际音频只有约 {seconds} 秒，播放到实际结尾后会切歌。':

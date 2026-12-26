@@ -22,7 +22,7 @@
     syncPlayback,
     persistPlayback,
     consumePendingSeek,
-    clearPendingSeek,
+    failPlayback,
     recoverSource,
     maybeCachePlayback,
   } from './lib/player.svelte';
@@ -54,7 +54,7 @@
     setEqualizerVolume,
   } from './lib/equalizer.svelte';
   import { showToast } from './lib/toast.svelte';
-  import { prefetchGuardTimes, stalledPlaybackAction } from '@tinymusic/shared/player/stall';
+  import { continuousBufferEnd, PlaybackClock, prefetchGuardTimes, stalledPlaybackAction } from '@tinymusic/shared/player/stall';
 
   // 自绘标题栏只出现在 Windows + Tauri（见 main.ts 的 data-chrome）
   const customChrome = document.documentElement.dataset.chrome === 'custom';
@@ -111,8 +111,19 @@
 
   let bootErr = $state('');
 
-  /** 播放失败：FLAC 不被 WebView 支持时自动退回 320k，其余错误照实显示 */
-  async function handlePlayError(err: unknown) {
+  function activeAudio(el: HTMLAudioElement) {
+    return !!player.src && el.src === player.src && (!el.currentSrc || el.currentSrc === player.src);
+  }
+
+  function playAudio(el: HTMLAudioElement) {
+    const src = player.src;
+    el.play().catch((err) => {
+      if (src !== player.src || err?.name === 'AbortError') return;
+      void handlePlayError(err, src);
+    });
+  }
+
+  async function handlePlayError(err: unknown, src: string) {
     const name = (err as DOMException)?.name;
     if (name === 'NotSupportedError' && (await fallbackFromLossless())) {
       showToast(t('当前系统不支持 FLAC，已切到 320k'));
@@ -120,12 +131,8 @@
       return;
     }
     // 直链过期也会以 NotSupportedError / 空源的形式冒出来，先换一条新直链试一次
-    if (await recoverSource()) {
-      player.error = '';
-      return;
-    }
-    player.error = t('播放失败：{err}', { err: String(err) });
-    syncPlayback('error');
+    if (src !== player.src || recoverSource()) return;
+    failPlayback(t('播放失败：{err}', { err: String(err) }));
   }
 
   onMount(() => {
@@ -139,6 +146,7 @@
     import('./lib/api').then(async ({ api: a }) => {
       try {
         const s = await a.settingsGet();
+        if (s.credential_warning) showToast(s.credential_warning, 7000);
         const legacy = localStorage.getItem('quality');
         if (legacy) {
           const mapped = legacy === 'high' ? 'standard' : legacy;
@@ -160,7 +168,9 @@
     void refreshAppCfg();
     // 「页面里已经出现过真实手势」：托盘 / 自动播放不能用来建 AudioContext
     let eqGesture = false;
+    const clock = new PlaybackClock();
     bindAudio((action, value) => {
+      clock.reset();
       const el = audio;
       if (!el) return;
       switch (action) {
@@ -174,7 +184,7 @@
           if (prepareEqualizerForPlay(eqGesture) === 'failed') {
             showToast(t('均衡器在当前系统不可用，已关闭'));
           }
-          el.play().catch((e) => void handlePlayError(e));
+          playAudio(el);
           break;
         case 'pause':
           el.pause();
@@ -238,74 +248,54 @@
       });
 
     const saveRecord = () => {
-      if (audio) player.progress = audio.currentTime;
-      persistPlayback(true);
-    };
-    let lastMediaTime = -1;
-    let lastMediaAdvance = performance.now();
-    let lastEndedKey = '';
-    let lastStallRecovery = 0;
-    const finishFromWatchdog = (el: HTMLAudioElement) => {
-      if (!player.current) return;
-      const key = `${player.current.provider}:${player.current.id}`;
-      if (lastEndedKey === key) return;
-      lastEndedKey = key;
-      lastMediaAdvance = performance.now();
-      if (el.currentTime > 0) player.duration = el.currentTime;
-      player.progress = player.duration;
-      onEnded();
+      if (audio && activeAudio(audio) && player.status !== 'loading') player.progress = audio.currentTime;
       persistPlayback(true);
     };
     const playbackWatchdog = window.setInterval(() => {
       const el = audio;
-      if (
-        !el ||
-        !el.currentSrc ||
-        el.currentSrc !== player.src ||
-        !player.current ||
-        el.paused ||
-        el.ended ||
-        player.status === 'error' ||
-        player.status === 'ended'
-      ) {
-        lastMediaTime = -1;
-        lastMediaAdvance = performance.now();
+      const loading = player.status === 'loading';
+      if (!el || !player.current || (!loading && (
+        !activeAudio(el) || el.paused || el.ended ||
+        (player.status !== 'playing' && player.status !== 'buffering')
+      ))) {
+        clock.reset();
         return;
       }
-      const now = performance.now();
-      if (lastMediaTime < 0 || Math.abs(el.currentTime - lastMediaTime) >= 0.05) {
-        lastMediaTime = el.currentTime;
-        lastMediaAdvance = now;
-        lastEndedKey = '';
-        return;
-      }
-      const declared =
-        Number.isFinite(el.duration) && el.duration > 0 ? el.duration : player.duration;
-      const guard = prefetchGuardTimes(player.prefetch, declared);
-      if (guard.effectiveEndSec !== null && el.currentTime >= guard.effectiveEndSec + 0.35) {
-        finishFromWatchdog(el);
-        return;
-      }
+
+      const phase = loading ? 'loading' : el.seeking ? 'seeking' : 'playing';
+      const position = loading ? player.progress : el.currentTime;
+      const stalledMs = clock.elapsed(performance.now(), phase, position);
+      if (!stalledMs) return;
+      const duration = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : player.duration;
+      const guard = prefetchGuardTimes(player.prefetch, duration);
+      const bufferedEnd = loading ? position : continuousBufferEnd(el.buffered, position);
       const action = stalledPlaybackAction({
-        currentTime: el.currentTime,
-        duration: el.duration,
-        bufferedEnd: el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0,
-        stalledMs: now - lastMediaAdvance,
+        currentTime: position, duration, bufferedEnd, stalledMs, loading,
+        seeking: el.seeking,
+        local: player.via === 'local' || player.via === 'cache' || player.current.provider === 'local',
         effectiveEndSec: guard.effectiveEndSec,
         prefetchFailedAtSec: guard.failedAtSec,
       });
-      if (action === 'end') {
-        finishFromWatchdog(el);
-      } else if (action === 'refresh' && now - lastStallRecovery >= 20_000) {
-        lastStallRecovery = now;
-        lastMediaAdvance = now;
-        void recoverSource().then((retried) => {
-          if (retried) return;
-          player.error = t('播放停滞，已尝试重新取流。可以点击重试。');
-          syncPlayback('error');
-        });
+      if (action === 'none') return;
+      clock.reset();
+      console.warn('[TinyMusic] playback', {
+        action, phase, via: player.via, position, bufferedEnd, stalledMs,
+        readyState: el.readyState, prefetch: player.prefetch?.state,
+      });
+      if (action === 'timeout') {
+        failPlayback(t('音频加载超时，可以点击重试。'));
+        return;
       }
-    }, 1000);
+      player.progress = position;
+      if (action === 'end') {
+        el.pause();
+        player.duration = position;
+        onEnded();
+        persistPlayback(true);
+      } else if (!recoverSource('stall')) {
+        failPlayback(t('播放停滞，已尝试重新取流。可以点击重试。'));
+      }
+    }, 500);
     const onVisibility = () => {
       if (document.hidden) saveRecord();
     };
@@ -578,14 +568,17 @@
   <audio
     bind:this={audio}
     crossorigin="anonymous"
+    preload="auto"
     ontimeupdate={(e) => {
       const a = e.currentTarget as HTMLAudioElement;
+      if (!activeAudio(a) || player.status === 'loading') return;
       player.progress = a.currentTime;
       maybeCachePlayback(a);
       persistPlayback();
     }}
     onloadedmetadata={(e) => {
       const a = e.currentTarget as HTMLAudioElement;
+      if (!activeAudio(a)) return;
       const duration = isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
       if (duration > 0) {
         const prefetchEnd = prefetchGuardTimes(player.prefetch, duration).effectiveEndSec;
@@ -593,8 +586,9 @@
       }
 
       // 恢复上次进度：等 metadata 就绪后再 seek，然后播放
-      const seekTo = consumePendingSeek();
-      if (seekTo != null) {
+      const pending = consumePendingSeek();
+      if (pending) {
+        const seekTo = pending.seconds;
         const target = duration > 0 ? Math.min(seekTo, Math.max(0, duration - 0.5)) : seekTo;
         try {
           a.currentTime = target;
@@ -602,46 +596,44 @@
           /* ignore */
         }
         player.progress = target;
-        a.play().catch((err) => void handlePlayError(err));
+        if (pending.autoplay) playAudio(a);
+        else syncPlayback('paused');
       }
       persistPlayback(true);
     }}
-    onended={() => {
+    onended={(e) => {
+      if (!activeAudio(e.currentTarget) || !e.currentTarget.ended) return;
       onEnded();
       persistPlayback(true);
     }}
-    onerror={() => {
-      clearPendingSeek();
-      // 挂掉的直链（缓存里的旧地址、代理 token 过期）先自动换一条再续播，
-      // 只有重试过了还失败才把错误摆到播放条上。
-      void recoverSource().then((retried) => {
-        if (retried) return;
-        const what =
-          player.current?.provider === 'local'
-            ? t('本地文件可能已移动或格式不受支持')
-            : isCloudProvider(player.current?.provider)
-            ? t('网盘文件可能已被删除或直链过期')
-            : t('直链可能已过期');
-        if (player.src) player.error = t('音频加载失败（{what}）', { what });
-        syncPlayback('error');
-      });
+    onerror={(e) => {
+      const a = e.currentTarget;
+      if (!activeAudio(a) || !a.error || recoverSource()) return;
+      const what = player.current?.provider === 'local'
+        ? t('本地文件可能已移动或格式不受支持')
+        : isCloudProvider(player.current?.provider)
+        ? t('网盘文件可能已被删除或直链过期')
+        : t('直链可能已过期');
+      failPlayback(t('音频加载失败（{what}）', { what }));
     }}
     onplay={(e) => {
       const a = e.currentTarget;
-      if (!a.paused && !a.ended && a.readyState < a.HAVE_FUTURE_DATA) {
+      if (activeAudio(a) && !a.paused && !a.ended && a.readyState < a.HAVE_FUTURE_DATA) {
         syncPlayback('buffering');
       }
     }}
     onwaiting={(e) => {
       const a = e.currentTarget;
-      if (!a.paused && !a.ended) syncPlayback('buffering');
+      if (activeAudio(a) && !a.paused && !a.ended) syncPlayback('buffering');
     }}
     onplaying={(e) => {
       const a = e.currentTarget;
-      if (!a.paused && !a.ended) syncPlayback('playing');
+      if (activeAudio(a) && !a.paused && !a.ended) syncPlayback('playing');
     }}
     onpause={(e) => {
-      player.progress = (e.currentTarget as HTMLAudioElement).currentTime;
+      const a = e.currentTarget;
+      if (!activeAudio(a) || !a.paused || player.status === 'loading' || player.status === 'ended') return;
+      player.progress = a.currentTime;
       syncPlayback('paused');
       persistPlayback(true);
     }}

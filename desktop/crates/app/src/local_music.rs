@@ -792,9 +792,9 @@ pub fn copy_library(state: &AppState, destination: &Path) -> Result<String, Stri
             }
         }
     }
-    let mut settings = state.settings.lock().unwrap();
+    let mut settings = state.settings_snapshot();
     settings.music_dir.clone_from(&selected);
-    save_settings(&state.config_dir, &settings);
+    commit_settings(state, settings)?;
     Ok(selected)
 }
 

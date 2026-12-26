@@ -237,13 +237,15 @@ export interface Settings {
   webdav_endpoint: string;
   webdav_root: string;
   webdav_username: string;
-  webdav_password: string;
+  /** 凭据已保存时省略相应字段。保存时省略表示沿用，空字符串表示清除。 */
+  credential_warning?: string;
+  webdav_password?: string;
   s3_enabled: boolean;
   s3_endpoint: string;
   s3_region: string;
   s3_bucket: string;
-  s3_access_key: string;
-  s3_secret_key: string;
+  s3_access_key?: string;
+  s3_secret_key?: string;
   s3_prefix: string;
   s3_path_style: boolean;
   // ---- 均衡器 ----

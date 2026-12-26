@@ -301,8 +301,7 @@ pub async fn dispatch(
             struct A {}
             #[allow(unused_variables)]
             let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = settings_get(state);
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            state.settings_snapshot().public_settings()
         }
         "settings_set" => {
             #[derive(serde::Deserialize)]
@@ -310,9 +309,12 @@ pub async fn dispatch(
             struct A {
                 settings: Settings,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = settings_set(state, a.settings)?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let keep = credentials::FIELDS.map(|key| args["settings"].get(key).is_none());
+            let a: A = serde_json::from_value(args).map_err(|_| "设置参数错误")?;
+            let state = state.strong();
+            tokio::task::spawn_blocking(move || update_settings(&state, a.settings, keep))
+                .await.map_err(|e| e.to_string())??;
+            Ok(Value::Null)
         }
         "quality_set" => {
             #[derive(serde::Deserialize)]

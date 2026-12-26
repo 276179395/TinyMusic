@@ -89,10 +89,10 @@
     try {
       const v = await api.settingsGet();
       s = v;
+      err = v.credential_warning ?? '';
       loaded = true;
     } catch (e) {
       err = String(e);
-      loaded = true;
     }
     try {
       caps = await api.qualityCapabilities();
@@ -106,8 +106,9 @@
     try {
       await api.settingsSet($state.snapshot(s) as Settings);
       setPreferredQuality(s.default_quality);
-      await refreshAppCfg();
-      savedHint = true;
+      const updated = await refreshAppCfg();
+      err = updated?.credential_warning ?? '';
+      savedHint = !err;
       setTimeout(() => (savedHint = false), 1500);
     } catch (e) {
       err = String(e);
@@ -209,7 +210,8 @@
     try {
       if (saveTimer) clearTimeout(saveTimer);
       await api.settingsSet($state.snapshot(s) as Settings);
-      await refreshAppCfg();
+      const updated = await refreshAppCfg();
+      err = updated?.credential_warning ?? '';
       s3Msg = await api.s3Test();
     } catch (e) {
       s3Err = String(e);
@@ -319,7 +321,26 @@
           disabled: c.v === 'hires' || c.v === 'atmos' || c.v === 'master',
         }))
   );
+  type CredentialField = 'webdav_password' | 's3_access_key' | 's3_secret_key';
+
+  async function changeCredential(field: CredentialField, value: string) {
+    if (saveTimer) clearTimeout(saveTimer);
+    s[field] = value;
+    await saveNow();
+    if (!err && value && s[field] === value) delete s[field];
+  }
 </script>
+
+{#snippet credentialInput(field: CredentialField, label: string)}
+  <input class="st-input st-input-wide" type="password"
+    aria-label={label} value={s[field] ?? ''}
+    placeholder={s[field] === undefined ? t('已保存，输入可替换') : ''}
+    onchange={(event) => changeCredential(field, event.currentTarget.value)}
+    spellcheck="false" autocomplete="off" />
+  {#if s[field] === undefined}
+    <button class="st-btn" type="button" onclick={() => changeCredential(field, '')}>{t('清除')}</button>
+  {/if}
+{/snippet}
 
 <div class="page settings-page">
   <div class="st-head">
@@ -625,9 +646,7 @@
         </div>
         <div class="st-row">
           <div class="st-label">{t('WebDAV 密码')}</div>
-          <input class="st-input st-input-wide" type="password"
-            aria-label={t('WebDAV 密码')} bind:value={s.webdav_password}
-            oninput={scheduleSave} autocomplete="off" />
+          {@render credentialInput('webdav_password', t('WebDAV 密码'))}
         </div>
       {/if}
 
@@ -683,26 +702,12 @@
 
           <div class="st-row">
             <div class="st-label">Access Key</div>
-            <input
-              class="st-input st-input-wide"
-              bind:value={s.s3_access_key}
-              aria-label="S3 Access Key"
-              oninput={scheduleSave}
-              spellcheck="false"
-              autocomplete="off"
-            />
+            {@render credentialInput('s3_access_key', 'S3 Access Key')}
           </div>
 
           <div class="st-row">
             <div class="st-label">Secret Key</div>
-            <input
-              class="st-input st-input-wide"
-              type="password"
-              bind:value={s.s3_secret_key}
-              aria-label="S3 Secret Key"
-              oninput={scheduleSave}
-              autocomplete="off"
-            />
+            {@render credentialInput('s3_secret_key', 'S3 Secret Key')}
           </div>
 
           <div class="st-row">

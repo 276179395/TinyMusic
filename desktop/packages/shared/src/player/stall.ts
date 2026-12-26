@@ -1,18 +1,51 @@
 /** 音频元素长时间没有前进时，决定结束当前曲目还是重新取流。 */
 
-export type StallAction = 'none' | 'end' | 'refresh';
+export type StallAction = 'none' | 'end' | 'refresh' | 'timeout';
+
+/** 只计算包含当前位置的连续缓冲。拖动后，远处的缓冲段不能用于判断解码是否停住。 */
+export function continuousBufferEnd(ranges: TimeRanges, position: number): number {
+  for (let i = 0; i < ranges.length; i++) {
+    if (ranges.start(i) <= position && ranges.end(i) >= position) return ranges.end(i);
+  }
+  return position;
+}
+
+/** 换源、暂停和拖动都打断之前的计时。加载时忽略旧音频元素的时间。 */
+export class PlaybackClock {
+  private phase = '';
+  private position = -1;
+  private since = 0;
+
+  reset() {
+    this.phase = '';
+  }
+
+  elapsed(now: number, phase: 'loading' | 'seeking' | 'playing', position: number) {
+    if (this.phase !== phase || Math.abs(position - this.position) >= 0.05) {
+      this.phase = phase;
+      this.position = position;
+      this.since = now;
+    }
+    return now - this.since;
+  }
+}
 
 export interface StallSnapshot {
   currentTime: number;
   duration: number;
   bufferedEnd: number;
   stalledMs: number;
+  local?: boolean;
+  seeking?: boolean;
+  loading?: boolean;
   /** 预读扫描得到的实际音频结束位置。 */
   effectiveEndSec?: number | null;
   /** 预读失败位置按文件比例折算出的播放时间。 */
   prefetchFailedAtSec?: number | null;
 }
 
+const LOCAL_STALL_MS = 3_000;
+const LOCAL_LOAD_MS = 8_000;
 const END_STALL_MS = 8_000;
 const REFRESH_STALL_MS = 20_000;
 const PREFETCH_STALL_MS = 3_000;
@@ -23,6 +56,7 @@ function tailSeconds(duration: number): number {
 
 export interface PrefetchTimingSource {
   state: string;
+  analysis_error?: string | null;
   total_bytes: number;
   failed_offset: number | null;
   declared_duration_sec: number | null;
@@ -50,6 +84,8 @@ export function prefetchGuardTimes(
     : prefetch.declared_duration_sec;
   const effective = prefetch.effective_duration_sec;
   const effectiveEndSec =
+    prefetch.state === 'done' &&
+    !prefetch.analysis_error &&
     Number.isFinite(effective) &&
     effective !== null &&
     effective >= 5 &&
@@ -76,6 +112,9 @@ export function stalledPlaybackAction({
   duration,
   bufferedEnd,
   stalledMs,
+  local = false,
+  seeking = false,
+  loading = false,
   effectiveEndSec,
   prefetchFailedAtSec,
 }: StallSnapshot): StallAction {
@@ -87,9 +126,16 @@ export function stalledPlaybackAction({
   ) {
     return 'none';
   }
+  // 尚未拿到地址或元数据时，媒体元素可能一直处于 paused，不能靠播放进度恢复。
+  if (loading) {
+    return stalledMs >= (local ? LOCAL_LOAD_MS : REFRESH_STALL_MS) ? 'timeout' : 'none';
+  }
+  if (seeking) {
+    return stalledMs >= (local ? LOCAL_LOAD_MS : REFRESH_STALL_MS) ? 'refresh' : 'none';
+  }
   if (
     Number.isFinite(effectiveEndSec) &&
-    effectiveEndSec !== null &&
+    effectiveEndSec != null &&
     effectiveEndSec > 0 &&
     currentTime >=
       effectiveEndSec -
@@ -102,7 +148,7 @@ export function stalledPlaybackAction({
   }
   if (
     Number.isFinite(prefetchFailedAtSec) &&
-    prefetchFailedAtSec !== null &&
+    prefetchFailedAtSec != null &&
     prefetchFailedAtSec > 0 &&
     stalledMs >= PREFETCH_STALL_MS
   ) {
@@ -112,14 +158,11 @@ export function stalledPlaybackAction({
       return 'end';
     }
   }
-  if (stalledMs >= END_STALL_MS && bufferedEnd > currentTime + 2) {
-    return 'end';
+  if (Number.isFinite(duration) && duration > 0 && currentTime > 0 &&
+      currentTime >= duration - tailSeconds(duration)) {
+    return stalledMs >= END_STALL_MS ? 'end' : 'none';
   }
-  if (!Number.isFinite(duration) || duration <= 0) {
-    return stalledMs >= REFRESH_STALL_MS ? 'refresh' : 'none';
-  }
-  if (stalledMs >= END_STALL_MS && currentTime >= duration - tailSeconds(duration)) {
-    return 'end';
-  }
-  return stalledMs >= REFRESH_STALL_MS ? 'refresh' : 'none';
+  // 歌曲中段，即便已有缓冲也不能推断曲终。慢速网盘仍给足缓冲时间。
+  const wait = local ? LOCAL_STALL_MS : bufferedEnd > currentTime + 2 ? 8_000 : REFRESH_STALL_MS;
+  return stalledMs >= wait ? 'refresh' : 'none';
 }

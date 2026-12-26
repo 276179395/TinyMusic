@@ -18,7 +18,6 @@
     refreshTrackQualities,
     playButtonLabel,
     actualLabelText,
-    playTrack,
     openLyrics,
     toggleQueue,
     toggleVolume,
@@ -76,14 +75,6 @@
     const v = Number((e.target as HTMLInputElement).value);
     scrubbing = false;
     seek(v);
-  }
-
-  function onMain() {
-    if (player.status === 'error' && player.current) {
-      void playTrack(player.current);
-      return;
-    }
-    toggle();
   }
 
   /** 播放器里的「…」菜单：歌词 / 下载 / 音质 / 详情入口都收在这里 */
@@ -277,7 +268,7 @@
 
     <button
       class="tb main"
-      onclick={onMain}
+      onclick={toggle}
       disabled={!player.current || player.status === 'loading'}
       title={playButtonLabel()}
       aria-label={playButtonLabel()}

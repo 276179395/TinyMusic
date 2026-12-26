@@ -98,6 +98,7 @@ export const shell: Record<string, string> = {
   '无损 FLAC': 'Lossless FLAC',
   '杜比全景声': 'Dolby Atmos',
   '母带': 'Master',
+  '已保存，输入可替换': 'Saved. Type to replace',
   '已保存': 'Saved',
   '简体中文': '简体中文',
   'English': 'English',

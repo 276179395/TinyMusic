@@ -21,6 +21,7 @@ use tinymusic_core::proxy::StreamProxy;
 use tinymusic_core::s3::{S3Config, S3};
 use tinymusic_core::storage::{DownloadRow, FailedDownload, FailedPart, Storage};
 
+mod credentials;
 pub mod dispatch;
 pub mod local_music;
 
@@ -49,8 +50,10 @@ use tinymusic_core::Error as CoreError;
 // ---------- 设置 ----------
 
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(skip)]
+    vault: credentials::Vault,
     pub download_dir: String,
     #[serde(default)]
     pub music_dir: String,
@@ -72,9 +75,9 @@ pub struct Settings {
     pub s3_region: String,
     #[serde(default)]
     pub s3_bucket: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub s3_access_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub s3_secret_key: String,
     #[serde(default = "default_s3_prefix")]
     pub s3_prefix: String,
@@ -89,7 +92,7 @@ pub struct Settings {
     pub webdav_root: String,
     #[serde(default)]
     pub webdav_username: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub webdav_password: String,
 
     // ---- 窗口 / 托盘 ----
@@ -141,6 +144,7 @@ fn default_close_to_tray() -> bool {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            vault: credentials::Vault::default(),
             download_dir: dirs_download(),
             music_dir: String::new(),
             cache_dir: String::new(),
@@ -266,23 +270,11 @@ pub fn normalize_settings(s: &mut Settings) -> bool {
 }
 
 
-pub fn load_settings(dir: &std::path::Path) -> Settings {
-    let p = dir.join("settings.json");
-    let mut s = std::fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if normalize_settings(&mut s) {
-        save_settings(dir, &s);
-    }
-    s
-}
-
-
-pub fn save_settings(dir: &std::path::Path, s: &Settings) {
-    if let Ok(txt) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(dir.join("settings.json"), txt);
-    }
+// 所有写操作持有 music_lock。访问系统钥匙串期间不占用播放读取设置的锁。
+fn commit_settings(state: &AppState, mut next: Settings) -> Result<(), String> {
+    credentials::save(&state.config_dir, &state.settings_snapshot(), &mut next)?;
+    *state.settings.lock().unwrap() = next;
+    Ok(())
 }
 
 // ---------- 网盘辅助 ----------
@@ -1832,15 +1824,15 @@ pub async fn favorites_pull(state: &AppState) -> Result<Vec<Track>, String> {
 }
 
 
-pub fn settings_get(state: &AppState) -> Settings {
-    state.settings_snapshot()
+pub fn settings_set(state: &AppState, settings: Settings) -> Result<(), String> {
+    update_settings(state, settings, [false; 3])
 }
 
-
-pub fn settings_set(state: &AppState, mut settings: Settings) -> Result<(), String> {
+fn update_settings(state: &AppState, mut settings: Settings, keep: [bool; 3]) -> Result<(), String> {
     let _music_guard = state.music_lock.lock().unwrap();
     normalize_settings(&mut settings);
     let current = state.settings_snapshot();
+    settings.keep_secrets(&current, keep);
     if settings.music_dir.trim().is_empty() {
         settings.music_dir = current.music_dir;
     } else if settings.music_dir != current.music_dir {
@@ -1857,11 +1849,7 @@ pub fn settings_set(state: &AppState, mut settings: Settings) -> Result<(), Stri
         Some(q) => return Err(format!("{} 当前未接入", q.label())),
         None => return Err("未知音质".into()),
     }
-    if let Ok(mut s) = state.settings.lock() {
-        *s = settings.clone();
-    }
-    save_settings(&state.config_dir, &settings);
-    Ok(())
+    commit_settings(state, settings)
 }
 
 
@@ -1871,13 +1859,11 @@ pub fn quality_set(state: &AppState, quality: String) -> Result<String, String> 
     if q.is_advanced() {
         return Err(format!("{} 当前未接入", q.label()));
     }
+    let _guard = state.music_lock.lock().unwrap();
     let mut settings = state.settings_snapshot();
     settings.default_quality = q.as_str().to_string();
     normalize_settings(&mut settings);
-    if let Ok(mut s) = state.settings.lock() {
-        *s = settings.clone();
-    }
-    save_settings(&state.config_dir, &settings);
+    commit_settings(state, settings)?;
     Ok(q.as_str().to_string())
 }
 
@@ -3198,7 +3184,9 @@ impl AppState {
             Storage::open(config_dir.join("tinymusic.db")).map_err(|e| format!("打开数据库失败: {e}"))?,
         );
         let has_settings_file = config_dir.join("settings.json").exists();
-        let mut settings = load_settings(&config_dir);
+        let path = config_dir.clone();
+        let mut settings = tokio::task::spawn_blocking(move || credentials::load(&path))
+            .await.map_err(|e| e.to_string())??;
         if settings.cache_dir.trim().is_empty() {
             settings.cache_dir = playback_cache::default_dir(&config_dir);
         }

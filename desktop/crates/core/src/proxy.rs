@@ -315,14 +315,22 @@ async fn serve_file(
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-    let meta = match tokio::fs::metadata(path).await {
-        Ok(m) => m,
+    // 基于同一个已打开的文件确定长度、定位和读取，避免先答复成功再打开失败。
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
         Err(_) => {
             let _ = write_plain(sock, 404, "file missing").await;
             return Ok(());
         }
     };
-    let size = meta.len();
+    let size = match file.metadata().await {
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => {
+            return write_plain(sock, 500, "file metadata unavailable")
+                .await
+                .map_err(Into::into)
+        }
+    };
     let ct = content_type
         .map(|s| s.to_string())
         .unwrap_or_else(|| mime_for_path(path).to_string());
@@ -360,7 +368,7 @@ async fn serve_file(
                     end = size.saturating_sub(1);
                 }
             }
-            if size == 0 || start >= size {
+            if size == 0 || start >= size || end < start {
                 let resp = format!(
                     "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nConnection: close\r\n\r\n",
                     size
@@ -371,10 +379,15 @@ async fn serve_file(
             partial = true;
         }
     }
-    if end < start {
-        end = start;
+    if method != "HEAD" && start > 0 {
+        if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
+            eprintln!("[tinymusic] local seek failed at {start}: {}", e.kind());
+            return write_plain(sock, 500, "file seek failed")
+                .await
+                .map_err(Into::into);
+        }
     }
-    let len = end - start + 1;
+    let len = if size == 0 { 0 } else { end - start + 1 };
 
     let mut head = String::new();
     head.push_str(if partial {
@@ -400,26 +413,33 @@ async fn serve_file(
         return Ok(());
     }
 
-    let mut file = match tokio::fs::File::open(path).await {
-        Ok(f) => f,
-        Err(_) => return Ok(()),
-    };
-    if start > 0 {
-        let _ = file.seek(std::io::SeekFrom::Start(start)).await;
-    }
     let mut left = len;
     let mut buf = vec![0u8; 64 * 1024];
     while left > 0 {
         let want = (buf.len() as u64).min(left) as usize;
         match file.read(&mut buf[..want]).await {
-            Ok(0) => break,
+            Ok(0) => {
+                eprintln!(
+                    "[tinymusic] local unexpected EOF at {}, expected {} bytes",
+                    start + len - left,
+                    size
+                );
+                break;
+            }
             Ok(n) => {
                 if sock.write_all(&buf[..n]).await.is_err() {
                     break; // 拖动进度条时客户端会主动断开
                 }
                 left -= n as u64;
             }
-            Err(_) => break,
+            Err(e) => {
+                eprintln!(
+                    "[tinymusic] local read failed at {}: {}",
+                    start + len - left,
+                    e.kind()
+                );
+                return Err(e.into());
+            }
         }
     }
     Ok(())
@@ -518,6 +538,12 @@ mod tests {
         assert_eq!(piece.len(), 100);
         assert_eq!(&piece[..], &bytes[3996..]);
 
+        let invalid = get(&http, &url, Some("bytes=1000-999")).await;
+        assert_eq!(invalid.status(), 416);
+        tokio::fs::write(&path, []).await.unwrap();
+        let empty = get(&http, &url, None).await;
+        assert_eq!(empty.content_length(), Some(0));
+        assert_eq!(get(&http, &url, Some("bytes=0-")).await.status(), 416);
         let _ = tokio::fs::remove_file(&path).await;
     }
 
