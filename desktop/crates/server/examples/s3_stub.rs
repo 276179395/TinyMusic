@@ -21,10 +21,9 @@ struct Store {
     dir: PathBuf,
 }
 
-fn safe_path(dir: &PathBuf, bucket: &str, key: &str) -> PathBuf {
-    let clean: String = key.chars().map(|c| if c == '/' { c } else { c }).collect();
+fn safe_path(dir: &std::path::Path, bucket: &str, key: &str) -> PathBuf {
     let mut p = dir.join(bucket);
-    for part in clean.split('/') {
+    for part in key.split('/') {
         if part.is_empty() || part == "." || part == ".." {
             continue;
         }
@@ -52,7 +51,10 @@ async fn put_object(
     StatusCode::OK.into_response()
 }
 
-async fn head_object(State(store): State<Arc<Store>>, Path((bucket, key)): Path<(String, String)>) -> Response {
+async fn head_object(
+    State(store): State<Arc<Store>>,
+    Path((bucket, key)): Path<(String, String)>,
+) -> Response {
     let path = safe_path(&store.dir, &bucket, &key);
     match std::fs::metadata(&path) {
         Ok(meta) => {
@@ -82,7 +84,10 @@ async fn get_object(
     };
     let total = bytes.len();
     // Range 支持（播放/校验都会用）
-    if let Some(range) = headers.get(axum::http::header::RANGE).and_then(|v| v.to_str().ok()) {
+    if let Some(range) = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Some(spec) = range.strip_prefix("bytes=") {
             let mut it = spec.splitn(2, '-');
             let start: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -98,33 +103,46 @@ async fn get_object(
             let mut res = StatusCode::PARTIAL_CONTENT.into_response();
             res.headers_mut().insert(
                 axum::http::header::CONTENT_RANGE,
-                format!("bytes {}-{}/{}", start, end, total).parse().unwrap(),
+                format!("bytes {}-{}/{}", start, end, total)
+                    .parse()
+                    .unwrap(),
             );
             *res.body_mut() = Body::from(slice);
             return res;
         }
     }
     let mut res = StatusCode::OK.into_response();
-    res.headers_mut()
-        .insert(axum::http::header::CONTENT_TYPE, "audio/mpeg".parse().unwrap());
+    res.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        "audio/mpeg".parse().unwrap(),
+    );
     *res.body_mut() = Body::from(bytes);
     res
 }
 
-async fn delete_object(State(store): State<Arc<Store>>, Path((bucket, key)): Path<(String, String)>) -> Response {
+async fn delete_object(
+    State(store): State<Arc<Store>>,
+    Path((bucket, key)): Path<(String, String)>,
+) -> Response {
     let path = safe_path(&store.dir, &bucket, &key);
     let _ = std::fs::remove_file(path);
     StatusCode::NO_CONTENT.into_response()
 }
 
 fn collect_files(dir: &PathBuf, base: &PathBuf, prefix: &str, out: &mut Vec<(String, u64)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
             collect_files(&path, base, prefix, out);
         } else {
-            let rel = path.strip_prefix(base).unwrap_or(&path).to_string_lossy().to_string();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
             let rel = rel.replace('\\', "/");
             if !rel.starts_with(prefix) {
                 continue;
@@ -142,7 +160,12 @@ async fn list_objects(
 ) -> Response {
     let prefix = q.get("prefix").cloned().unwrap_or_default();
     let mut items = Vec::new();
-    collect_files(&store.dir.join(&bucket), &store.dir.join(&bucket), &prefix, &mut items);
+    collect_files(
+        &store.dir.join(&bucket),
+        &store.dir.join(&bucket),
+        &prefix,
+        &mut items,
+    );
     items.sort();
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
@@ -188,7 +211,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::create_dir_all(&dir)?;
     let store = Arc::new(Store { dir: dir.clone() });
-    println!("S3 stub listening on 127.0.0.1:{port}, dir={}", dir.display());
+    println!(
+        "S3 stub listening on 127.0.0.1:{port}, dir={}",
+        dir.display()
+    );
 
     let app = Router::new()
         .route("/", get(|| async { "s3-stub" }))

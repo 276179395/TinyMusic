@@ -93,7 +93,7 @@
       {
         label: t('复制歌曲 ID'),
         icon: icons.link,
-        run: () => copyText(track!.id, t('已复制歌曲 ID')),
+        run: () => void copyText(track!.id, t('已复制歌曲 ID')),
       },
     ]);
   }

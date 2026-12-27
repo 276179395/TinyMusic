@@ -7,6 +7,7 @@ import {
   prevIndexManual,
   queueAfterRemove,
   queueInsertAfterCurrent,
+  trackForStorage,
 } from '@tinymusic/shared/player/queue';
 
 import { api, formatLabel, qualityLabel, type AudioFormat, type LyricLine, type PlaybackPrefetchStatus, type PlayerSource, type Quality, type QualityCapability, type Track, type TrackQualities } from './api';
@@ -373,8 +374,12 @@ function restorePlayback() {
     const rec = JSON.parse(raw) as Partial<PlaybackRecordV1>;
     if (!rec || !isTrack(rec.current) || !Array.isArray(rec.queue)) return;
 
-    const current = rec.current;
-    const queue = rec.queue.filter(isTrack);
+    const current = trackForStorage(rec.current);
+    const cleaned = rec.queue.map((track) => isTrack(track) ? trackForStorage(track) : track);
+    if (current !== rec.current || cleaned.some((track, i) => track !== rec.queue![i])) {
+      writeLS(PLAYBACK_KEY, JSON.stringify({ ...rec, current, queue: cleaned }));
+    }
+    const queue = cleaned.filter(isTrack);
     if (!queue.some((t) => sameTrack(t, current))) queue.unshift(current);
     let index = typeof rec.index === 'number' ? rec.index : -1;
     if (index < 0 || index >= queue.length || !sameTrack(queue[index], current)) {
@@ -446,8 +451,8 @@ export function persistPlayback(force = false) {
 
   const rec: PlaybackRecordV1 = {
     v: 1,
-    current: player.current,
-    queue,
+    current: trackForStorage(player.current),
+    queue: queue.map(trackForStorage),
     index,
     progress: player.progress,
     duration: player.duration || player.current.duration_sec || 0,
@@ -597,13 +602,14 @@ function coverTtlSec(url: string | null | undefined): number {
  * 几小时前的列表；快过期/已过期就重签一次，避免播放条/歌词页显示裂图。
  * 直链还有富余时不打扰网盘。
  */
-async function refreshTrackCover(track: Track, local = false) {
+export async function refreshTrackCover(track: Track, local = false) {
   const localTrack = track.provider === 'local';
   if (!localTrack && !isCloudProvider(track.provider)) return;
   if (!localTrack && !local && coverTtlSec(track.cover) > 300) return;
   try {
-    const fresh = await api.s3Cover(track.id, track.provider);
-    if (!player.current || !sameTrack(player.current, track)) return;
+    const { id, provider } = track;
+    const fresh = await api.s3Cover(id, provider);
+    if (player.current?.id !== id || player.current.provider !== provider) return;
     if (fresh) {
       player.current.cover = fresh;
     } else if (localTrack || coverTtlSec(player.current.cover) <= 300) {
@@ -703,9 +709,10 @@ export function recoverSource(reason: 'error' | 'stall' = 'error') {
   const key = `${track.provider}:${track.id}`;
   if (recoveredKey === key) return false;
   recoveredKey = key;
-  // 卡顿时先重开本地副本；只有明确的媒体错误才跳过下载和缓存。
+  // 只有本地副本本身报错才跳过它。网盘流中断时可能已经下载或缓存完成。
   void startAt(Math.max(0, player.index), {
-    fromSec: player.progress, force: true, retry: true, allowLocal: reason === 'stall',
+    fromSec: player.progress, force: true, retry: true,
+    allowLocal: reason === 'stall' || isCloudProvider(player.via),
   });
   return true;
 }
@@ -736,6 +743,17 @@ export async function playTrack(track: Track, queue?: Track[]) {
   await startAt(player.index);
 }
 
+function replayCurrent() {
+  // 播放期间可能已生成下载或完整缓存，交给 player_open 按现有优先级重新选源。
+  if (isCloudProvider(player.via) || player.via === 'cache') {
+    void startAt(player.index);
+    return;
+  }
+  listener?.('seek', 0);
+  player.progress = 0;
+  listener?.('play');
+}
+
 /** 播放/暂停/继续 —— 单一入口，按当前状态决定动作 */
 export function toggle() {
   if (!player.current) return;
@@ -747,14 +765,11 @@ export function toggle() {
   }
   if (!player.src) {
     // 出错后重试、或恢复了上次记录还没取流：从当前进度继续。
-    // 这里强制跳过缓存 —— 上次登录时的直链多半已经过期了。
+    // 强制刷新旧直链，仍优先使用本地下载或完整缓存。
     void startAt(Math.max(0, player.index), { fromSec: player.progress, force: true });
     return;
   }
-  if (player.status === 'ended') {
-    listener?.('seek', 0);
-    player.progress = 0;
-  }
+  if (player.status === 'ended') return replayCurrent();
   listener?.('play');
 }
 
@@ -819,12 +834,7 @@ export function prev() {
 
 /** 音频自然播放结束：单曲循环自己重开，其余按循环方式决定下一步 */
 export function onEnded() {
-  if (player.repeat === 'one') {
-    listener?.('seek', 0);
-    player.progress = 0;
-    listener?.('play');
-    return;
-  }
+  if (player.repeat === 'one') return replayCurrent();
   const i = nextIndex();
   if (i === null) {
     player.progress = player.duration;

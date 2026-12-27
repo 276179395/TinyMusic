@@ -124,11 +124,18 @@ impl S3 {
         }
     }
 
+    fn validate_key(key: &str) -> Result<()> {
+        if key.starts_with('/') || key.split('/').any(|part| matches!(part, "." | "..")) {
+            return Err(Error::Parse("S3 对象路径不能被规范化为其他对象".into()));
+        }
+        Ok(())
+    }
+
     /// 把 `key` 拼成完整的规范路径（已做 AWS 风格 percent-encoding）
     fn object_path(&self, key: &str) -> Result<(String, String)> {
         let ep = self.endpoint()?;
         let bucket = self.cfg.bucket.trim().trim_matches('/');
-        let key = key.trim_start_matches('/');
+        Self::validate_key(key)?;
         let mut path = ep.base_path.clone();
         if self.cfg.path_style {
             path.push('/');
@@ -161,10 +168,11 @@ impl S3 {
                         .await
                 }
             };
-            if !matches!(result, Err(Error::PayloadTooLarge(_))) {
+            let Err(Error::PayloadTooLarge { rejected, .. }) = &result else {
                 return result;
-            }
-            let Some(smaller) = sizes.next() else {
+            };
+            // 末片可能远小于设定的分片大小。
+            let Some(smaller) = sizes.find(|size| size < rejected) else {
                 return result;
             };
             part_size = Some(smaller);
@@ -194,10 +202,10 @@ impl S3 {
             .send()
             .await
             .map_err(|e| Error::Http(format!("S3 上传请求失败：{}", e)))?;
-        if !resp.status().is_success() {
-            return Err(put_error(resp).await);
+        if !matches!(resp.status().as_u16(), 200 | 201 | 204) {
+            return Err(put_error(resp, body.len()).await);
         }
-        Ok(())
+        confirm_empty_response(resp, "上传").await
     }
 
     async fn put_object_multipart(
@@ -281,7 +289,7 @@ impl S3 {
                 .await
                 .map_err(|e| Error::Http(format!("S3 分片 {} 上传失败：{}", number, e)))?;
             if !resp.status().is_success() {
-                return Err(put_error(resp).await);
+                return Err(put_error(resp, chunk.len()).await);
             }
             let etag = resp
                 .headers()
@@ -346,8 +354,24 @@ impl S3 {
 
     /// 读取对象内容；对象不存在时返回 `Ok(None)`（比如库里的歌已经被删掉）
     pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.read_object(key, false).await
+    }
+
+    async fn read_object(&self, key: &str, moving: bool) -> Result<Option<Vec<u8>>> {
         match self.get_object_response(key).await? {
-            Some(response) => Ok(Some(response.bytes().await?.to_vec())),
+            Some(response) => {
+                let expected = response.content_length();
+                if moving && expected.is_none() {
+                    return Err(Error::Http("无法确认 S3 对象的完整长度".into()));
+                }
+                let bytes = response.bytes().await?;
+                if expected.is_some_and(|n| n != bytes.len() as u64)
+                    || (bytes.is_empty() && crate::library::is_audio_key(key))
+                {
+                    return Err(Error::Http("S3 对象内容不完整".into()));
+                }
+                Ok(Some(bytes.to_vec()))
+            }
             None => Ok(None),
         }
     }
@@ -379,7 +403,7 @@ impl S3 {
                 code, brief
             )));
         }
-        Ok(Some(resp))
+        Ok(Some(crate::cloud::complete_object(resp)?))
     }
 
     /// 列出前缀下的对象 key（最多 1000 个，单页上限）
@@ -393,12 +417,13 @@ impl S3 {
     pub async fn list_keys_all(&self, prefix: &str) -> Result<Vec<String>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
         // 上限只是防服务端返回异常 token 时死循环：1000 页 = 100 万对象
         for _ in 0..1_000 {
             let (keys, next) = self.list_keys_page(prefix, token.as_deref()).await?;
             out.extend(keys);
             match next {
-                Some(t) if token.as_ref() == Some(&t) => {
+                Some(t) if !seen.insert(t.clone()) => {
                     return Err(Error::Parse("S3 分页标记重复".into()))
                 }
                 Some(t) => token = Some(t),
@@ -464,7 +489,19 @@ impl S3 {
                 status, brief
             )));
         }
-        parse_listing(&resp.text().await?)
+        if resp.status() != reqwest::StatusCode::OK
+            || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
+        {
+            return Err(Error::Parse("S3 对象列表响应不完整".into()));
+        }
+        let page = parse_listing(&resp.text().await?)?;
+        for key in &page.0 {
+            Self::validate_key(key)?;
+            if !key.starts_with(prefix) {
+                return Err(Error::Parse("S3 返回了查询前缀以外的对象".into()));
+            }
+        }
+        Ok(page)
     }
 
     /// 连通性测试：能列出对象就算通过
@@ -571,7 +608,7 @@ impl S3 {
             .send()
             .await
             .map_err(|e| Error::Http(format!("S3 删除请求失败：{}", e)))?;
-        if !resp.status().is_success() && resp.status().as_u16() != 204 {
+        if !matches!(resp.status().as_u16(), 200 | 204) {
             let code = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
             let brief: String = text.chars().take(240).collect();
@@ -580,7 +617,7 @@ impl S3 {
                 code, brief
             )));
         }
-        Ok(())
+        confirm_empty_response(resp, "删除").await
     }
 
     /// 移动对象：读 → 写新 key → 删旧 key。
@@ -588,8 +625,11 @@ impl S3 {
     /// 没有用服务端 CopyObject：实测 RustFS 对带 `x-amz-copy-source` 的请求
     /// 签名处理与 AWS 不一致（SignatureDoesNotMatch），而 GET/PUT/DELETE 都是通的。
     pub async fn move_object(&self, from_key: &str, to_key: &str) -> Result<()> {
+        if from_key == to_key {
+            return Err(Error::Parse("S3 源对象和目标对象相同".into()));
+        }
         let data = self
-            .get_object(from_key)
+            .read_object(from_key, true)
             .await?
             .ok_or_else(|| Error::Http("源对象不存在".into()))?;
         self.put_object(to_key, data, content_type_for_key(to_key))
@@ -664,14 +704,8 @@ impl S3 {
 
 fn content_type_for_key(key: &str) -> &'static str {
     let lower = key.to_ascii_lowercase();
-    if lower.ends_with(".mp3") {
-        "audio/mpeg"
-    } else if lower.ends_with(".flac") {
-        "audio/flac"
-    } else if lower.ends_with(".m4a") || lower.ends_with(".mp4") {
-        "audio/mp4"
-    } else if lower.ends_with(".ogg") {
-        "audio/ogg"
+    if crate::library::is_audio_key(key) || lower.ends_with(".mp4") {
+        crate::library::audio_content_type(key)
     } else if lower.ends_with(".lrc") || lower.ends_with(".txt") {
         "text/plain; charset=utf-8"
     } else if lower.ends_with(".json") {
@@ -701,12 +735,25 @@ fn complete_multipart_body(parts: &[(u32, String)]) -> String {
     xml
 }
 
+/// PutObject 和 DeleteObject 成功响应没有正文，防止将代理的登录页当作移动成功。
+async fn confirm_empty_response(mut response: reqwest::Response, action: &str) -> Result<()> {
+    if response.chunk().await?.is_some() {
+        return Err(Error::Http(format!(
+            "S3 {action}返回了意外内容，无法确认操作成功"
+        )));
+    }
+    Ok(())
+}
+
 /// 仅数据 PUT 被拒才有缩片的意义。初始化、合并失败应直接返回。
-async fn put_error(response: reqwest::Response) -> Error {
+async fn put_error(response: reqwest::Response, rejected: usize) -> Error {
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();
     if status == 413 {
-        Error::PayloadTooLarge(body.chars().take(240).collect())
+        Error::PayloadTooLarge {
+            rejected,
+            message: body.chars().take(240).collect(),
+        }
     } else {
         upload_error(status, &body)
     }
@@ -789,7 +836,9 @@ fn parse_listing(xml: &str) -> Result<(Vec<String>, Option<String>)> {
         ListBucketResult {
             #[serde(rename = "Contents", default)]
             objects: Vec<Object>,
-            #[serde(rename = "IsTruncated", default)]
+            #[serde(rename = "KeyCount")]
+            count: Option<usize>,
+            #[serde(rename = "IsTruncated")]
             truncated: bool,
             #[serde(rename = "NextContinuationToken")]
             next: Option<String>,
@@ -802,15 +851,20 @@ fn parse_listing(xml: &str) -> Result<(Vec<String>, Option<String>)> {
     }
     let Listing::ListBucketResult {
         objects,
+        count,
         truncated,
         next,
     } = quick_xml::de::from_str(xml)
         .map_err(|e| Error::Parse(format!("S3 对象列表格式异常：{e}")))?;
+    if count.is_some_and(|n| n != objects.len()) || objects.iter().any(|o| o.key.is_empty()) {
+        return Err(Error::Parse("S3 对象列表条目不完整".into()));
+    }
+    let next = next.filter(|s| !s.trim().is_empty());
+    if !truncated && next.is_some() {
+        return Err(Error::Parse("S3 分页标记不一致".into()));
+    }
     let token = if truncated {
-        Some(
-            next.filter(|s| !s.is_empty())
-                .ok_or_else(|| Error::Parse("S3 列表缺少下一页标记".into()))?,
-        )
+        Some(next.ok_or_else(|| Error::Parse("S3 列表缺少下一页标记".into()))?)
     } else {
         None
     };
@@ -876,7 +930,11 @@ mod tests {
 
     #[test]
     fn explains_413_as_proxy_limit() {
-        let err = Error::PayloadTooLarge("413".into()).to_string();
+        let err = Error::PayloadTooLarge {
+            rejected: 5 * MIB,
+            message: "413".into(),
+        }
+        .to_string();
         assert!(err.contains("client_max_body_size"));
         assert!(err.contains("5 MiB"));
         let other = upload_error(403, "AccessDenied").to_string();
@@ -899,7 +957,7 @@ mod tests {
 
     #[test]
     fn parses_listing_xml() {
-        let xml = r#"<ListBucketResult><Contents><Key>a &amp; b.mp3</Key></Contents>
+        let xml = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a &amp; b.mp3</Key></Contents>
 <Contents><Key>TinyMusic/歌单/x.flac</Key></Contents></ListBucketResult>"#;
         let (keys, _) = parse_listing(xml).unwrap();
         assert_eq!(keys.len(), 2);
@@ -920,6 +978,9 @@ mod tests {
         };
         let s3 = S3::new(cfg, reqwest::Client::new());
         let (url, path) = s3.object_path("TinyMusic/歌单/a b.mp3").unwrap();
+        for key in ["/song.mp3", "old/../song.mp3", "old/./song.mp3"] {
+            assert!(s3.object_path(key).is_err());
+        }
         assert_eq!(
             url,
             "http://127.0.0.1:9000/music/TinyMusic/%E6%AD%8C%E5%8D%95/a%20b.mp3"

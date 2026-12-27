@@ -158,7 +158,7 @@ impl WebDav {
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        Ok(Some(checked(response)?))
+        Ok(Some(crate::cloud::complete_object(checked(response)?)?))
     }
 
     pub async fn list_keys(&self, prefix: &str) -> Result<Vec<String>> {

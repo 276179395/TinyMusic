@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cloud::CloudLibrary;
 use crate::download::build_filename;
 use crate::model::{AudioFormat, Availability, Codec, LyricLine, Quality, Track};
-use crate::cloud::CloudLibrary;
 use crate::storage::Storage;
 
 /// 根目录散歌在网盘页里的伪歌单名（不是真实目录，保留名不可用来建歌单）
@@ -14,11 +14,22 @@ pub const ROOT_PLAYLIST_LABEL: &str = "未分类";
 
 /// 网盘里的「喜欢」歌单目录名
 pub const FAVORITES_PLAYLIST: &str = "喜欢";
+const COVER_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+pub const SIDECARS: [(&str, &[&str]); 2] = [("lyrics", &["lrc"]), ("cover", COVER_EXTENSIONS)];
+
+pub fn sidecar_extensions() -> impl Iterator<Item = &'static str> {
+    SIDECARS
+        .into_iter()
+        .flat_map(|(_, extensions)| extensions.iter().copied())
+}
+
 const WEBDAV_PLAYLIST_ORDER: &str = "webdav_playlist_order";
 
 pub fn reorder_webdav_playlists(storage: &Storage, names: &[String]) -> Result<(), String> {
     let value = serde_json::to_string(names).map_err(|e| e.to_string())?;
-    storage.meta_set(WEBDAV_PLAYLIST_ORDER, &value).map_err(|e| e.to_string())
+    storage
+        .meta_set(WEBDAV_PLAYLIST_ORDER, &value)
+        .map_err(|e| e.to_string())
 }
 
 fn webdav_playlist_order(storage: &Storage) -> Vec<String> {
@@ -195,7 +206,7 @@ pub async fn list_s3_playlists(
                     .rsplit_once('.')
                     .map(|(a, _)| a)
                     .unwrap_or(first.as_str());
-                if let Some(img) = find_sibling(&lower, stem, &["jpg", "jpeg", "png", "webp"]) {
+                if let Some(img) = find_sibling(&lower, stem, COVER_EXTENSIONS) {
                     cover = client.cover_url(&img).await;
                 }
             }
@@ -221,7 +232,7 @@ pub async fn list_s3_playlists(
                 .rsplit_once('.')
                 .map(|(a, _)| a)
                 .unwrap_or(first.as_str());
-            if let Some(img) = find_sibling(&lower, stem, &["jpg", "jpeg", "png", "webp"]) {
+            if let Some(img) = find_sibling(&lower, stem, COVER_EXTENSIONS) {
                 cover = client.cover_url(&img).await;
             }
         }
@@ -271,7 +282,7 @@ pub async fn signed_cover_for(client: &CloudLibrary, audio_key: &str) -> Option<
         .rsplit_once('.')
         .map(|(a, _)| a)
         .unwrap_or(audio_key);
-    let key = find_sibling(&lower, stem, &["jpg", "jpeg", "png", "webp"])?;
+    let key = find_sibling(&lower, stem, COVER_EXTENSIONS)?;
     client.cover_url(&key).await
 }
 
@@ -282,7 +293,10 @@ fn parent_prefix(key: &str) -> &str {
 /// 批量刷新 s3 曲目的封面直链；同一个目录只列一次。
 pub async fn refresh_s3_covers(client: &CloudLibrary, tracks: &mut [Track]) {
     let mut cache: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    for t in tracks.iter_mut().filter(|t| t.provider == client.provider()) {
+    for t in tracks
+        .iter_mut()
+        .filter(|t| t.provider == client.provider())
+    {
         let key = t.id.clone();
         let folder = parent_prefix(&key);
         let entries = match cache.get(folder).cloned() {
@@ -300,7 +314,7 @@ pub async fn refresh_s3_covers(client: &CloudLibrary, tracks: &mut [Track]) {
             }
         };
         let stem = key.rsplit_once('.').map(|(a, _)| a).unwrap_or(key.as_str());
-        t.cover = match find_sibling(&entries, stem, &["jpg", "jpeg", "png", "webp"]) {
+        t.cover = match find_sibling(&entries, stem, COVER_EXTENSIONS) {
             Some(key) => client.cover_url(&key).await,
             None => None,
         };
@@ -315,7 +329,7 @@ async fn build_track_rows(client: &CloudLibrary, keys: &[String]) -> Vec<S3Track
     for key in keys.iter().filter(|k| is_audio_key(k)) {
         let stem = key.rsplit_once('.').map(|(a, _)| a).unwrap_or(key.as_str());
         let (artist, title) = parse_track_filename(stem);
-        let cover_key = find_sibling(&lower, stem, &["jpg", "jpeg", "png", "webp"]);
+        let cover_key = find_sibling(&lower, stem, COVER_EXTENSIONS);
         let cover = match &cover_key {
             Some(key) => client.cover_url(key).await,
             None => None,
@@ -353,7 +367,10 @@ async fn build_track_rows(client: &CloudLibrary, keys: &[String]) -> Vec<S3Track
     rows
 }
 
-pub async fn list_s3_track_rows(client: &CloudLibrary, name: &str) -> Result<Vec<S3TrackRow>, String> {
+pub async fn list_s3_track_rows(
+    client: &CloudLibrary,
+    name: &str,
+) -> Result<Vec<S3TrackRow>, String> {
     let folder = client.playlist_prefix(name);
     let keys = client
         .list_keys_all(&folder)
@@ -436,6 +453,10 @@ pub fn audio_content_type(key: &str) -> &'static str {
         "audio/flac"
     } else if lower.ends_with(".m4a") || lower.ends_with(".mp4") {
         "audio/mp4"
+    } else if lower.ends_with(".aac") {
+        "audio/aac"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
     } else if lower.ends_with(".ogg") {
         "audio/ogg"
     } else {
@@ -480,22 +501,48 @@ pub fn sanitize_playlist_name(raw: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-/// 新建歌单：本地记录 + 写一个 .keep 标记，空歌单也能被其他设备发现。
-pub async fn create_s3_playlist(
+/// 保持桌面新建和上传时的命名规则。操作已有目录时不能改写源名称。
+pub fn new_playlist_name(raw: &str) -> Result<String, String> {
+    let name = sanitize_playlist_name(&raw.replace(['/', '\\'], "-"))?;
+    if name.chars().count() > 60 {
+        return Err("歌单名太长了（最多 60 个字符）".into());
+    }
+    Ok(name)
+}
+
+/// 目标的首个分页可能没有对象，检查完整列表后才能写入。
+async fn ensure_empty_playlist(
     client: &CloudLibrary,
-    storage: &Storage,
+    folder: &str,
     name: &str,
-) -> Result<String, String> {
-    let name = sanitize_playlist_name(name)?;
-    let folder = client.playlist_prefix(&name);
+) -> Result<(), String> {
     if !client
-        .list_keys(&folder)
+        .list_keys_all(folder)
         .await
         .map_err(|e| e.to_string())?
         .is_empty()
     {
         return Err(format!("已经有叫「{name}」的歌单了"));
     }
+    Ok(())
+}
+
+/// 新建歌单：本地记录 + 写一个 .keep 标记，空歌单也能被其他设备发现。
+pub async fn create_s3_playlist(
+    client: &CloudLibrary,
+    storage: &Storage,
+    name: &str,
+) -> Result<String, String> {
+    let name = new_playlist_name(name)?;
+    if let CloudLibrary::WebDav(webdav, _) = client {
+        webdav
+            .create_playlist(&name)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(name);
+    }
+    let folder = client.playlist_prefix(&name);
+    ensure_empty_playlist(client, &folder, &name).await?;
     let key = format!("{folder}.keep");
     client
         .put_object(&key, Vec::new(), "application/octet-stream")
@@ -505,18 +552,43 @@ pub async fn create_s3_playlist(
     Ok(name)
 }
 
+/// 不能把已有的对象目录自动裁剪成另一个目录，尤其是删除和移动操作。
+fn validate_playlist_source(client: &CloudLibrary, name: &str) -> Result<(), String> {
+    if matches!(client, CloudLibrary::S3(_)) && sanitize_playlist_name(name)? != name {
+        return Err("源歌单名包含首尾空白，无法安全操作".into());
+    }
+    if matches!(name, FAVORITES_PLAYLIST | ROOT_PLAYLIST_LABEL) {
+        return Err("保留歌单不能删除或重命名".into());
+    }
+    Ok(())
+}
+
 /// 删除歌单：连同云端对象一起删。
-pub async fn purge_s3_playlist(client: &CloudLibrary, storage: &Storage, name: &str) -> Result<(), String> {
-    let name = sanitize_playlist_name(name)?;
-    let folder = playlist_prefix(&client.normalized_prefix(), &name);
-    let keys = client.list_keys(&folder).await.map_err(|e| e.to_string())?;
+pub async fn purge_s3_playlist(
+    client: &CloudLibrary,
+    storage: &Storage,
+    name: &str,
+) -> Result<(), String> {
+    validate_playlist_source(client, name)?;
+    if let CloudLibrary::WebDav(webdav, _) = client {
+        return webdav
+            .delete_playlist(name)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let folder = client.playlist_prefix(name);
+    // 先检查所有分页，避免半途中遇到坏页后只删除一部分。
+    let keys = client
+        .list_keys_all(&folder)
+        .await
+        .map_err(|e| e.to_string())?;
     for key in keys {
         client
             .delete_object(&key)
             .await
             .map_err(|e| format!("删除 {key} 失败：{e}"))?;
     }
-    storage.remove_s3_playlist(&name).map_err(|e| e.to_string())
+    storage.remove_s3_playlist(name).map_err(|e| e.to_string())
 }
 
 /// 重命名歌单：把旧目录里的对象逐个搬到新目录。
@@ -537,36 +609,23 @@ pub async fn rename_playlist(
     new: &str,
     mut moved: impl FnMut(&str, &str) -> Result<(), String>,
 ) -> Result<String, String> {
-    let old = match client {
-        CloudLibrary::S3(_) => sanitize_playlist_name(old)?,
-        CloudLibrary::WebDav(..) => old.to_owned(),
-    };
+    validate_playlist_source(client, old)?;
     let new = sanitize_playlist_name(new)?;
-    if old == FAVORITES_PLAYLIST || old == ROOT_PLAYLIST_LABEL {
-        return Err("保留歌单不能重命名".into());
-    }
     if old == new {
         return Ok(new);
     }
-    let old_folder = client.playlist_prefix(&old);
+    let old_folder = client.playlist_prefix(old);
     let new_folder = client.playlist_prefix(&new);
     if let CloudLibrary::WebDav(webdav, _) = client {
         webdav
-            .rename_playlist(&old, &new)
+            .rename_playlist(old, &new)
             .await
             .map_err(|e| e.to_string())?;
         moved(&old_folder, &new_folder)?;
-        rename_webdav_playlist_in_order(storage, &old, &new)?;
+        rename_webdav_playlist_in_order(storage, old, &new)?;
         return Ok(new);
     }
-    if !client
-        .list_keys(&new_folder)
-        .await
-        .map_err(|e| e.to_string())?
-        .is_empty()
-    {
-        return Err(format!("已经有叫「{new}」的歌单了"));
-    }
+    ensure_empty_playlist(client, &new_folder, &new).await?;
     let keys = client
         .list_keys_all(&old_folder)
         .await
@@ -587,24 +646,31 @@ pub async fn rename_playlist(
             moved(&key, &target)?;
         }
     }
-    storage
-        .remove_s3_playlist(&old)
-        .map_err(|e| e.to_string())?;
+    storage.remove_s3_playlist(old).map_err(|e| e.to_string())?;
     storage.save_s3_playlist(&new).map_err(|e| e.to_string())?;
     Ok(new)
 }
 
-/// 删除单曲：音频 + 同名歌词/封面，并从「喜欢」里清掉。
-pub async fn delete_s3_track(client: &CloudLibrary, storage: &Storage, key: &str) -> Result<(), String> {
-    if key.trim().is_empty() {
-        return Err("曲目 key 为空".into());
+async fn delete_track_files(client: &CloudLibrary, key: &str) -> Result<(), String> {
+    if !is_audio_key(key) || key_under_prefix(key, &client.normalized_prefix()).is_none() {
+        return Err("曲目路径必须指向当前音乐目录下的音频文件".into());
     }
     client.delete_object(key).await.map_err(|e| e.to_string())?;
     let stem = key.rsplit_once('.').map(|(a, _)| a).unwrap_or(key);
-    for ext in ["lrc", "jpg", "jpeg", "png", "webp"] {
+    for ext in sidecar_extensions() {
         let _ = client.delete_object(&format!("{stem}.{ext}")).await;
     }
-    let _ = storage.remove_favorite("s3", key);
+    Ok(())
+}
+
+/// 删除单曲：音频 + 同名歌词/封面，并从「喜欢」里清掉。
+pub async fn delete_s3_track(
+    client: &CloudLibrary,
+    storage: &Storage,
+    key: &str,
+) -> Result<(), String> {
+    delete_track_files(client, key).await?;
+    let _ = storage.remove_favorite(client.provider(), key);
     Ok(())
 }
 
@@ -647,7 +713,7 @@ pub async fn move_s3_track(
         .await
         .map_err(|e| format!("移动 {key} 失败：{e}"))?;
     let stem = key.rsplit_once('.').map(|(a, _)| a).unwrap_or(key);
-    for ext in ["lrc", "jpg", "jpeg", "png", "webp"] {
+    for ext in sidecar_extensions() {
         let from = format!("{stem}.{ext}");
         if !from.starts_with(&old_folder) {
             continue;
@@ -660,10 +726,10 @@ pub async fn move_s3_track(
     // 收藏就是「喜欢」目录里的副本：移出目录等于取消喜欢，移回来等于重新喜欢。
     let old_key = key.to_string();
     let new_key = format!("{new_folder}{filename}");
-    let liked = storage
-        .list_favorites()
-        .ok()
-        .and_then(|list| list.into_iter().find(|t| t.provider == "s3" && t.id == old_key));
+    let liked = storage.list_favorites().ok().and_then(|list| {
+        list.into_iter()
+            .find(|t| t.provider == "s3" && t.id == old_key)
+    });
     if let Some(mut liked) = liked {
         let _ = storage.remove_favorite("s3", &old_key);
         if is_favorite_key(&new_key, &prefix) {
@@ -701,37 +767,9 @@ pub fn replace_ext(key: &str, ext: &str) -> String {
     }
 }
 
-/// LRC 文本 → 歌词行（同一句可以挂多个时间戳）
+/// 保留带时间戳的空行，用于清空上一句歌词。
 pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
-    let mut out = Vec::new();
-    for raw in text.lines() {
-        let mut rest = raw.trim();
-        let mut stamps = Vec::new();
-        while let Some(tail) = rest.strip_prefix('[') {
-            let Some(end) = tail.find(']') else { break };
-            let tag = &tail[..end];
-            match tag.split_once(':').and_then(|(m, s)| {
-                let m: f64 = m.trim().parse().ok()?;
-                let s: f64 = s.trim().parse().ok()?;
-                Some(m * 60_000.0 + s * 1000.0)
-            }) {
-                Some(ms) => {
-                    stamps.push(ms.max(0.0) as u32);
-                    rest = &tail[end + 1..];
-                }
-                None => break,
-            }
-        }
-        let line = rest.trim();
-        for ms in stamps {
-            out.push(LyricLine {
-                time_ms: ms,
-                text: line.to_string(),
-            });
-        }
-    }
-    out.sort_by_key(|l| l.time_ms);
-    out
+    crate::text::parse_lrc_lines(text, true)
 }
 
 /// 「喜欢」目录的完整前缀（带上网盘前缀）
@@ -748,7 +786,10 @@ pub fn is_favorite_key(key: &str, prefix: &str) -> bool {
 ///
 /// 把 key 指向的音频连同同名歌词/封面复制进「喜欢」目录，返回副本的 key；
 /// 已经在「喜欢」里就直接返回原 key。源对象不存在时返回 None。
-pub async fn copy_into_favorites_opt(client: &CloudLibrary, key: &str) -> Result<Option<String>, String> {
+pub async fn copy_into_favorites_opt(
+    client: &CloudLibrary,
+    key: &str,
+) -> Result<Option<String>, String> {
     let key = key.trim();
     if key.is_empty() {
         return Err("曲目 key 为空".into());
@@ -774,7 +815,7 @@ pub async fn copy_into_favorites_opt(client: &CloudLibrary, key: &str) -> Result
         .collect();
     let stem = key.rsplit_once('.').map(|(a, _)| a).unwrap_or(key);
     let mut extras = Vec::new();
-    for ext in ["lrc", "jpg", "jpeg", "png", "webp"] {
+    for ext in sidecar_extensions() {
         if let Some(k) = find_sibling(&entries, stem, &[ext]) {
             extras.push(k);
         }
@@ -814,12 +855,7 @@ pub async fn remove_from_favorites(client: &CloudLibrary, key: &str) -> Result<(
     if !is_favorite_key(key, &prefix) {
         return Ok(());
     }
-    client.delete_object(key).await.map_err(|e| e.to_string())?;
-    let stem = key.rsplit_once('.').map(|(a, _)| a).unwrap_or(key);
-    for ext in ["lrc", "jpg", "jpeg", "png", "webp"] {
-        let _ = client.delete_object(&format!("{stem}.{ext}")).await;
-    }
-    Ok(())
+    delete_track_files(client, key).await
 }
 
 /// 「喜欢」目录里的全部歌曲：收藏只认这一份实物。
@@ -976,6 +1012,7 @@ mod tests {
 
     #[test]
     fn lrc_parses_multiple_stamps_and_sorts() {
+        assert_eq!(parse_lrc("[00:03.00]")[0].text, "");
         let lines = parse_lrc("[00:02.00]two\n[00:01.00][00:03.00]one");
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].time_ms, 1000);
@@ -1015,7 +1052,10 @@ mod tests {
 
     #[test]
     fn favorite_key_ignores_case_and_punctuation() {
-        assert_eq!(favorite_key("5:20AM", "Soldout"), favorite_key("5 20am", "SOLDOUT"));
+        assert_eq!(
+            favorite_key("5:20AM", "Soldout"),
+            favorite_key("5 20am", "SOLDOUT")
+        );
         assert_ne!(favorite_key("A", "X"), favorite_key("B", "X"));
     }
 

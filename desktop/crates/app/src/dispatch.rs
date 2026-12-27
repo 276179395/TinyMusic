@@ -19,7 +19,9 @@ pub async fn dispatch(
             let state = state.strong();
             tokio::task::spawn_blocking(move || {
                 serde_json::to_value(local_music::library(&state)?).map_err(|e| e.to_string())
-            }).await.map_err(|e| e.to_string())?
+            })
+            .await
+            .map_err(|e| e.to_string())?
         }
         "local_music_folders" => {
             serde_json::to_value(local_music::folders(state)?).map_err(|e| e.to_string())
@@ -27,17 +29,29 @@ pub async fn dispatch(
         "local_music_create_folder" => {
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
-            struct A { name: String }
+            struct A {
+                name: String,
+            }
             let args: A = serde_json::from_value(args).map_err(|e| format!("参数错误: {e}"))?;
-            serde_json::to_value(local_music::create_folder(state, &args.name)?).map_err(|e| e.to_string())
+            serde_json::to_value(local_music::create_folder(state, &args.name)?)
+                .map_err(|e| e.to_string())
         }
         "local_music_set_folder_track" => {
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
-            struct A { folder: String, id: String, included: bool }
+            struct A {
+                folder: String,
+                id: String,
+                included: bool,
+            }
             let args: A = serde_json::from_value(args).map_err(|e| format!("参数错误: {e}"))?;
-            serde_json::to_value(local_music::set_folder_track(state, &args.folder, &args.id, args.included)?)
-                .map_err(|e| e.to_string())
+            serde_json::to_value(local_music::set_folder_track(
+                state,
+                &args.folder,
+                &args.id,
+                args.included,
+            )?)
+            .map_err(|e| e.to_string())
         }
         "local_music_set_favorite" => {
             #[derive(serde::Deserialize)]
@@ -47,8 +61,12 @@ pub async fn dispatch(
                 included: bool,
             }
             let args: A = serde_json::from_value(args).map_err(|e| format!("参数错误: {e}"))?;
-            serde_json::to_value(local_music::set_favorite(state, &args.track, args.included)?)
-                .map_err(|e| e.to_string())
+            serde_json::to_value(local_music::set_favorite(
+                state,
+                &args.track,
+                args.included,
+            )?)
+            .map_err(|e| e.to_string())
         }
         "local_music_change_folder" => {
             #[derive(serde::Deserialize)]
@@ -58,8 +76,12 @@ pub async fn dispatch(
                 name: String,
             }
             let args: A = serde_json::from_value(args).map_err(|e| format!("参数错误: {e}"))?;
-            serde_json::to_value(local_music::change_folder(state, &args.id, Some(&args.name))?)
-                .map_err(|e| e.to_string())
+            serde_json::to_value(local_music::change_folder(
+                state,
+                &args.id,
+                Some(&args.name),
+            )?)
+            .map_err(|e| e.to_string())
         }
         "local_music_delete_folder" => {
             #[derive(serde::Deserialize)]
@@ -128,7 +150,8 @@ pub async fn dispatch(
                 track: Track,
                 quality: String,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = resolve(state, a.track, a.quality).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -138,7 +161,8 @@ pub async fn dispatch(
             struct A {
                 track: Track,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = track_qualities(state, a.track).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -149,7 +173,8 @@ pub async fn dispatch(
                 provider: String,
                 track: Track,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = track_detail(state, a.provider, a.track).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -162,8 +187,10 @@ pub async fn dispatch(
                 force_refresh: Option<bool>,
                 allow_local: Option<bool>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = player_open(state, a.track, a.quality, a.force_refresh, a.allow_local).await?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let out =
+                player_open(state, a.track, a.quality, a.force_refresh, a.allow_local).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
         "download_start" => {
@@ -173,7 +200,8 @@ pub async fn dispatch(
                 track: Track,
                 quality: Option<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let cb: ProgressFn = sink.ok_or_else(|| "缺少进度回调".to_string())?;
             let out = download_start(state, a.track, a.quality, cb).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
@@ -183,7 +211,8 @@ pub async fn dispatch(
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = download_list(state)?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -192,16 +221,18 @@ pub async fn dispatch(
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = download_clear(state)?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            download_clear(state)?;
+            Ok(Value::Null)
         }
         "download_failures" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = download_failures(state)?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -211,18 +242,20 @@ pub async fn dispatch(
             struct A {
                 id: String,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = download_failure_dismiss(state, a.id)?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            download_failure_dismiss(state, a.id)?;
+            Ok(Value::Null)
         }
         "download_failures_clear" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = download_failures_clear(state)?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            download_failures_clear(state)?;
+            Ok(Value::Null)
         }
         "download_retry_failed" => {
             #[derive(serde::Deserialize)]
@@ -230,7 +263,8 @@ pub async fn dispatch(
             struct A {
                 ids: Vec<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = download_retry_failed(state, a.ids).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -240,9 +274,10 @@ pub async fn dispatch(
             struct A {
                 track: Track,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = favorite_add(state, a.track)?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            favorite_add(state, a.track)?;
+            Ok(Value::Null)
         }
         "favorite_remove" => {
             #[derive(serde::Deserialize)]
@@ -256,16 +291,18 @@ pub async fn dispatch(
                 #[serde(default)]
                 artist: Option<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = favorite_remove(state, a.provider, a.id, a.title, a.artist)?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            favorite_remove(state, a.provider, a.id, a.title, a.artist)?;
+            Ok(Value::Null)
         }
         "favorite_list" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = favorite_list(state)?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -282,7 +319,8 @@ pub async fn dispatch(
                 #[serde(default)]
                 artist: Option<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = favorite_check(state, a.provider, a.id, a.title, a.artist)?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -291,7 +329,8 @@ pub async fn dispatch(
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = favorites_pull(state).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -300,7 +339,8 @@ pub async fn dispatch(
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             state.settings_snapshot().public_settings()
         }
         "settings_set" => {
@@ -313,7 +353,8 @@ pub async fn dispatch(
             let a: A = serde_json::from_value(args).map_err(|_| "设置参数错误")?;
             let state = state.strong();
             tokio::task::spawn_blocking(move || update_settings(&state, a.settings, keep))
-                .await.map_err(|e| e.to_string())??;
+                .await
+                .map_err(|e| e.to_string())??;
             Ok(Value::Null)
         }
         "quality_set" => {
@@ -322,7 +363,8 @@ pub async fn dispatch(
             struct A {
                 quality: String,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = quality_set(state, a.quality)?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -331,7 +373,8 @@ pub async fn dispatch(
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = quality_capabilities();
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -342,7 +385,8 @@ pub async fn dispatch(
                 tracks: Vec<Track>,
                 quality: Option<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let cb: ProgressFn = sink.ok_or_else(|| "缺少进度回调".to_string())?;
             let out = download_batch(state, a.tracks, a.quality, cb).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
@@ -352,7 +396,8 @@ pub async fn dispatch(
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = s3_test(state).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -361,9 +406,11 @@ pub async fn dispatch(
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct A {}
             #[allow(unused_variables)]
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             if cmd == "s3_playlist_listing" {
-                return serde_json::to_value(playlist_listing(state).await?).map_err(|e| e.to_string());
+                return serde_json::to_value(playlist_listing(state).await?)
+                    .map_err(|e| e.to_string());
             }
             let out = s3_playlists(state).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
@@ -375,7 +422,8 @@ pub async fn dispatch(
                 name: String,
                 root: Option<bool>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = s3_playlist_tracks(state, a.name, a.root).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -385,9 +433,10 @@ pub async fn dispatch(
             struct A {
                 name: String,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = s3_playlist_purge(state, a.name).await?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            s3_playlist_purge(state, a.name).await?;
+            Ok(Value::Null)
         }
         "s3_playlist_rename" | "s3_playlist_rename_report" => {
             #[derive(serde::Deserialize)]
@@ -396,7 +445,8 @@ pub async fn dispatch(
                 old: String,
                 new: String,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             if cmd == "s3_playlist_rename_report" {
                 let out = playlist_rename_report(state, a.old, a.new).await?;
                 return serde_json::to_value(out).map_err(|e| e.to_string());
@@ -411,7 +461,8 @@ pub async fn dispatch(
                 key: String,
                 provider: Option<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = s3_cover(state, a.key, a.provider).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -421,9 +472,10 @@ pub async fn dispatch(
             struct A {
                 key: String,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = s3_track_delete(state, a.key).await?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            s3_track_delete(state, a.key).await?;
+            Ok(Value::Null)
         }
         "s3_playlists_reorder" => {
             #[derive(serde::Deserialize)]
@@ -431,9 +483,10 @@ pub async fn dispatch(
             struct A {
                 names: Vec<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
-            let out = s3_playlists_reorder(state, a.names)?;
-            serde_json::to_value(out).map_err(|e| e.to_string())
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            s3_playlists_reorder(state, a.names)?;
+            Ok(Value::Null)
         }
         "s3_playlist_create" => {
             #[derive(serde::Deserialize)]
@@ -441,7 +494,8 @@ pub async fn dispatch(
             struct A {
                 name: String,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = s3_playlist_create(state, a.name).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -453,7 +507,8 @@ pub async fn dispatch(
                 quality: Option<String>,
                 playlist: Option<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let cb: ProgressFn = sink.ok_or_else(|| "缺少进度回调".to_string())?;
             let out = s3_download(state, a.track, a.quality, a.playlist, cb).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
@@ -466,7 +521,8 @@ pub async fn dispatch(
                 quality: Option<String>,
                 playlist: Option<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let cb: ProgressFn = sink.ok_or_else(|| "缺少进度回调".to_string())?;
             let out = s3_download_batch(state, a.tracks, a.quality, a.playlist, cb).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
@@ -477,7 +533,8 @@ pub async fn dispatch(
             struct A {
                 playlist: Option<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let out = s3_integrity_check(state, a.playlist).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -488,7 +545,8 @@ pub async fn dispatch(
                 playlist: Option<String>,
                 ids: Vec<String>,
             }
-            let a: A = serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
+            let a: A =
+                serde_json::from_value(args.clone()).map_err(|e| format!("参数错误: {e}"))?;
             let cb: S3FixFn = s3_sink.ok_or_else(|| "缺少进度回调".to_string())?;
             let out = s3_integrity_fix(state, a.playlist, a.ids, cb).await?;
             serde_json::to_value(out).map_err(|e| e.to_string())

@@ -11,15 +11,15 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use tinymusic_core::cloud::CloudLibrary;
 use tinymusic_core::download::{build_filename, build_lrc, DownloadExtras, Downloader};
 use tinymusic_core::http::HttpClient;
 use tinymusic_core::id3;
 use tinymusic_core::model::*;
-use tinymusic_core::cloud::CloudLibrary;
-use tinymusic_core::webdav::WebDav;
 use tinymusic_core::proxy::StreamProxy;
 use tinymusic_core::s3::{S3Config, S3};
 use tinymusic_core::storage::{DownloadRow, FailedDownload, FailedPart, Storage};
+use tinymusic_core::webdav::WebDav;
 
 mod credentials;
 pub mod dispatch;
@@ -34,8 +34,7 @@ pub trait Host: Send + Sync {
     fn failed(&self, failures: &[FailedDownload]);
 }
 
-/// 根目录散歌在网盘页里的伪歌单名（不是真实目录，保留名不可用来建歌单）
-pub const ROOT_PLAYLIST_LABEL: &str = "未分类";
+pub use tinymusic_core::library::{FAVORITES_PLAYLIST, ROOT_PLAYLIST_LABEL};
 
 /// 不需要事件出口的宿主（测试、server 的兜底实现）
 pub struct NoopHost;
@@ -48,7 +47,6 @@ impl Host for NoopHost {
 use tinymusic_core::Error as CoreError;
 
 // ---------- 设置 ----------
-
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -109,7 +107,6 @@ pub struct Settings {
     /// 预增益（dB）
     #[serde(default)]
     pub eq_preamp: f32,
-
 }
 
 pub fn default_webdav_root() -> String {
@@ -120,26 +117,21 @@ pub fn default_concurrency() -> u32 {
     2
 }
 
-
 pub fn default_settings_version() -> u32 {
     1
 }
-
 
 pub fn default_region() -> String {
     "us-east-1".into()
 }
 
-
 pub fn default_s3_prefix() -> String {
     "TinyMusic".into()
 }
 
-
 fn default_close_to_tray() -> bool {
     !cfg!(target_os = "linux")
 }
-
 
 impl Default for Settings {
     fn default() -> Self {
@@ -172,7 +164,6 @@ impl Default for Settings {
     }
 }
 
-
 /// 把旧沙盒容器的绝对路径改写到当前容器。
 ///
 /// 只有在两端都落在 `/Documents/` 之下时才改写（iOS 特征）；
@@ -192,7 +183,6 @@ pub fn rebase_sandbox_path(stored: &str, current_default: &str) -> String {
     stored.to_string()
 }
 
-
 pub fn dirs_download() -> String {
     let base = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -205,7 +195,6 @@ pub fn dirs_download() -> String {
 }
 
 // ---------- 应用状态 ----------
-
 
 mod playback_cache;
 mod playback_prefetch;
@@ -228,7 +217,6 @@ pub struct AppState {
     pub me: std::sync::OnceLock<std::sync::Weak<AppState>>,
 }
 
-
 impl AppState {
     pub fn provider(&self, id: &str) -> Result<Arc<dyn MusicProvider>, String> {
         self.providers
@@ -242,7 +230,6 @@ impl AppState {
         self.settings.lock().map(|s| s.clone()).unwrap_or_default()
     }
 }
-
 
 pub fn normalize_settings(s: &mut Settings) -> bool {
     let mut changed = false;
@@ -269,7 +256,6 @@ pub fn normalize_settings(s: &mut Settings) -> bool {
     changed
 }
 
-
 // 所有写操作持有 music_lock。访问系统钥匙串期间不占用播放读取设置的锁。
 fn commit_settings(state: &AppState, mut next: Settings) -> Result<(), String> {
     credentials::save(&state.config_dir, &state.settings_snapshot(), &mut next)?;
@@ -278,7 +264,6 @@ fn commit_settings(state: &AppState, mut next: Settings) -> Result<(), String> {
 }
 
 // ---------- 网盘辅助 ----------
-
 
 pub fn s3_client(state: &AppState) -> Result<CloudLibrary, String> {
     cloud_client_for_settings(state, state.settings_snapshot())
@@ -291,7 +276,8 @@ fn cloud_client_for_settings(state: &AppState, s: Settings) -> Result<CloudLibra
             &s.webdav_root,
             s.webdav_username,
             s.webdav_password,
-        ).map_err(|error| error.to_string())?;
+        )
+        .map_err(|error| error.to_string())?;
         return Ok(CloudLibrary::WebDav(client, state.proxy.clone()));
     }
     if !s.s3_enabled {
@@ -314,7 +300,6 @@ fn cloud_client_for_settings(state: &AppState, s: Settings) -> Result<CloudLibra
     Ok(CloudLibrary::S3(S3::new(cfg, state.http.client().clone())))
 }
 
-
 fn is_cloud_provider(provider: &str) -> bool {
     matches!(provider, "s3" | "webdav")
 }
@@ -327,50 +312,11 @@ fn track_cloud_client(state: &AppState, provider: &str) -> Result<CloudLibrary, 
     Ok(client)
 }
 
-pub use tinymusic_core::library::{is_audio_key, object_key, playlist_prefix, replace_ext};
-
-
-pub fn audio_content_type(key: &str) -> &'static str {
-    let lower = key.to_ascii_lowercase();
-    if lower.ends_with(".flac") {
-        "audio/flac"
-    } else if lower.ends_with(".m4a") || lower.ends_with(".mp4") {
-        "audio/mp4"
-    } else if lower.ends_with(".ogg") {
-        "audio/ogg"
-    } else {
-        "audio/mpeg"
-    }
-}
-
-
-pub fn sniff_image_mime(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "image/png"
-    } else if bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        "image/jpeg"
-    }
-}
-
-
-pub fn sanitize_playlist_name(raw: &str) -> Result<String, String> {
-    let name = raw.trim().replace(['/', '\\'], "-");
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        return Err("歌单名不能为空".into());
-    }
-    if name.chars().count() > 60 {
-        return Err("歌单名太长了（最多 60 个字符）".into());
-    }
-    Ok(name)
-}
-
-
-/// 网盘里的「喜欢」歌单目录名
-pub const FAVORITES_PLAYLIST: &str = "喜欢";
-
+use tinymusic_core::library::SIDECARS;
+pub use tinymusic_core::library::{
+    audio_content_type, is_audio_key, new_playlist_name as sanitize_playlist_name, object_key,
+    parse_lrc, playlist_prefix, replace_ext, s3_audio_format, sniff_image_mime,
+};
 
 /// 点喜欢之后：把这首歌放进网盘「喜欢」目录（收藏就是目录里那份副本）。
 /// 返回失败记录（有的话）让调用方弹窗。
@@ -416,16 +362,16 @@ pub async fn sync_favorite_track(state: &AppState, track: &Track) -> Option<Fail
     let task_id = format!("fav-{}-{}", seq, track.id);
 
     let outcome = upload_one_s3(
-        state.http.clone(),
-        state.storage.clone(),
-        state.downloader.clone(),
+        state,
         p,
         client,
         track.clone(),
         q,
         FAVORITES_PLAYLIST.to_string(),
-        task_id,
-        None,
+        Transfer {
+            task_id,
+            on_progress: None,
+        },
     )
     .await;
 
@@ -434,7 +380,6 @@ pub async fn sync_favorite_track(state: &AppState, track: &Track) -> Option<Fail
     }
     outcome.failure
 }
-
 
 /// 复制到「喜欢」成功后，把本地收藏缓存换成副本的 key。
 ///
@@ -447,16 +392,13 @@ fn remember_favorite_copy(state: &AppState, source: &Track, target: &str) {
     let _ = state.storage.add_favorite(&copy);
 }
 
-
 /// 音频 / 歌词 / 封面失败后的自动重试次数（不含首次尝试）
 pub const PART_RETRIES: u32 = 5;
 
-
 /// 失败记录的稳定 id：同一首歌 + 同一个目标只留一条
 pub fn failure_id(target: &str, track: &Track) -> String {
-    format!("{}:{}:{}", target, track.provider, track.id)
+    FailedDownload::key(target, &track.provider, &track.id)
 }
-
 
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -464,7 +406,6 @@ pub fn now_secs() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
-
 
 /// 通用重试：可重试的错误再试 `PART_RETRIES` 次，指数退避。
 ///
@@ -484,8 +425,10 @@ where
             Err(e) => {
                 if matches!(
                     e,
-                    CoreError::Unavailable | CoreError::Unsupported(_) | CoreError::Cancelled
-                        | CoreError::PayloadTooLarge(_)
+                    CoreError::Unavailable
+                        | CoreError::Unsupported(_)
+                        | CoreError::Cancelled
+                        | CoreError::PayloadTooLarge { .. }
                 ) {
                     return Err(e.to_string());
                 }
@@ -495,7 +438,6 @@ where
     }
     Err(last)
 }
-
 
 /// 组装一条失败记录（调用方负责写入 storage 并通知前端）
 pub fn failure_record(
@@ -518,7 +460,6 @@ pub fn failure_record(
     }
 }
 
-
 /// 一次下载/上传的结果
 pub struct TrackOutcome {
     /// 音频本体是否成功；歌词/封面失败不影响它
@@ -528,7 +469,6 @@ pub struct TrackOutcome {
     /// 有失败（哪怕只是封面）就带上，便于任务结束后弹窗
     failure: Option<FailedDownload>,
 }
-
 
 /// 下载时顺带准备的封面与歌词。
 ///
@@ -597,10 +537,9 @@ pub async fn build_extras(
             let track = detail_track.clone();
             async move {
                 // 详情接口容易限流/变慢：超时算失败，交给重试
-                let detail =
-                    tokio::time::timeout(Duration::from_secs(12), provider.detail(&track))
-                        .await
-                        .map_err(|_| CoreError::Http("歌词请求超时".into()))??;
+                let detail = tokio::time::timeout(Duration::from_secs(12), provider.detail(&track))
+                    .await
+                    .map_err(|_| CoreError::Http("歌词请求超时".into()))??;
                 Ok(detail.lyrics)
             }
         })
@@ -619,7 +558,6 @@ pub async fn build_extras(
     (extras, failures)
 }
 
-
 /// 封面候选地址：先原图（高清），再列表里的缩略图；两者相同只留一个。
 pub fn cover_candidates(url: &str, hires: Option<String>) -> Vec<String> {
     match hires {
@@ -627,7 +565,6 @@ pub fn cover_candidates(url: &str, hires: Option<String>) -> Vec<String> {
         _ => vec![url.to_string()],
     }
 }
-
 
 /// 抓一张封面图。
 ///
@@ -654,7 +591,6 @@ async fn fetch_cover_bytes(
     Ok(bytes)
 }
 
-
 pub fn cover_mime(extras: &DownloadExtras) -> &str {
     if extras.cover_mime.trim().is_empty() {
         "image/jpeg"
@@ -663,22 +599,30 @@ pub fn cover_mime(extras: &DownloadExtras) -> &str {
     }
 }
 
+/// 旧音源下载与上传共用的进度通道。
+struct Transfer {
+    task_id: String,
+    on_progress: Option<ProgressFn>,
+}
 
 /// 本地下载一首：取流 → 下载音频 → 写歌词 / 封面内嵌，每一步都自动重试。
 ///
 /// 失败的音频 / 歌词 / 封面会写进 `download_failures`，任务结束后前端弹窗，
 /// 用户可以只重试失败的部分。
-pub async fn download_one_local(
-    http: Arc<HttpClient>,
-    storage: Arc<Storage>,
-    downloader: Arc<Downloader>,
+async fn download_one_local(
+    state: &AppState,
     provider: Arc<dyn MusicProvider>,
     track: Track,
     q: Quality,
     dir: PathBuf,
-    task_id: String,
-    on_progress: Option<ProgressFn>,
+    Transfer {
+        task_id,
+        on_progress,
+    }: Transfer,
 ) -> TrackOutcome {
+    let storage = &state.storage;
+    let http = state.http.clone();
+    let downloader = &state.downloader;
     let _ = storage.insert_download(&task_id, &track, q, "", 0, "running");
 
     // 1) 取流
@@ -719,14 +663,8 @@ pub async fn download_one_local(
     let fname = build_filename(&track, ext);
 
     // 本地无损不写 ID3，封面没有落点，就不用抓
-    let (extras, mut parts) = build_extras(
-        http,
-        provider,
-        &track,
-        !info.format.lossless,
-        true,
-    )
-    .await;
+    let (extras, mut parts) =
+        build_extras(http, provider, &track, !info.format.lossless, true).await;
 
     // 2) 音频本体（音质档位已经降好，重试时不再降）
     let res = with_retries({
@@ -757,7 +695,7 @@ pub async fn download_one_local(
                         &extras,
                         Box::new(move |downloaded, total| {
                             if let Some(ch) = &ch {
-                                let _ = ch(Progress {
+                                ch(Progress {
                                     task_id: tid.clone(),
                                     downloaded,
                                     total,
@@ -777,14 +715,8 @@ pub async fn download_one_local(
                 .map(|m| m.len() as i64)
                 .unwrap_or(0);
             let location = path.to_string_lossy().to_string();
-            let _ = storage.insert_download(
-                &task_id,
-                &track,
-                info.quality,
-                &location,
-                bytes,
-                "done",
-            );
+            let _ =
+                storage.insert_download(&task_id, &track, info.quality, &location, bytes, "done");
             if parts.is_empty() {
                 // 之前失败过但这次下全了：清掉旧记录，别让用户以为还坏着
                 let _ = storage.remove_download_failure(&failure_id("local", &track));
@@ -794,8 +726,7 @@ pub async fn download_one_local(
                     failure: None,
                 }
             } else {
-                let failure =
-                    failure_record(&track, info.quality, "local", "", &location, parts);
+                let failure = failure_record(&track, info.quality, "local", "", &location, parts);
                 let _ = storage.upsert_download_failure(&failure);
                 TrackOutcome {
                     ok: true,
@@ -825,7 +756,6 @@ pub async fn download_one_local(
 }
 
 // ---------- 命令 ----------
-
 
 pub async fn resolve(
     state: &AppState,
@@ -859,12 +789,8 @@ pub async fn resolve(
     p.resolve(&track, q).await.map_err(|e| e.to_string())
 }
 
-
 /// 列表接口没带 MINFO 时，按曲目探测可播档位。
-pub async fn track_qualities(
-    state: &AppState,
-    track: Track,
-) -> Result<TrackQualities, String> {
+pub async fn track_qualities(state: &AppState, track: Track) -> Result<TrackQualities, String> {
     if track.provider == local_music::PROVIDER {
         return Ok(TrackQualities {
             available: vec![],
@@ -894,7 +820,6 @@ pub async fn track_qualities(
     p.track_qualities(&track).await.map_err(|e| e.to_string())
 }
 
-
 pub async fn track_detail(
     state: &AppState,
     provider: String,
@@ -912,7 +837,11 @@ pub async fn track_detail(
         if provider == local_music::PROVIDER {
             track.cover = local_cover(state, &path).await;
         }
-        return Ok(TrackDetail { track, lyrics, preview_range_ms: None });
+        return Ok(TrackDetail {
+            track,
+            lyrics,
+            preview_range_ms: None,
+        });
     }
     if is_cloud_provider(&provider) {
         let client = track_cloud_client(state, &provider)?;
@@ -929,41 +858,6 @@ pub async fn track_detail(
     let p = state.provider(&provider)?;
     p.detail(&track).await.map_err(|e| e.to_string())
 }
-
-
-/// LRC 文本 → 歌词行（同一句可以挂多个时间戳）
-pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
-    let mut out = Vec::new();
-    for raw in text.lines() {
-        let mut rest = raw.trim();
-        let mut stamps = Vec::new();
-        while let Some(tail) = rest.strip_prefix('[') {
-            let Some(end) = tail.find(']') else { break };
-            let tag = &tail[..end];
-            match tag.split_once(':').and_then(|(m, s)| {
-                let m: f64 = m.trim().parse().ok()?;
-                let s: f64 = s.trim().parse().ok()?;
-                Some(m * 60_000.0 + s * 1000.0)
-            }) {
-                Some(ms) => {
-                    stamps.push(ms.max(0.0) as u32);
-                    rest = &tail[end + 1..];
-                }
-                None => break,
-            }
-        }
-        let line = rest.trim();
-        for ms in stamps {
-            out.push(LyricLine {
-                time_ms: ms,
-                text: line.to_string(),
-            });
-        }
-    }
-    out.sort_by_key(|l| l.time_ms);
-    out
-}
-
 
 async fn open_audio_file(
     state: &AppState,
@@ -1052,7 +946,6 @@ pub async fn player_open(
     })
 }
 
-
 #[derive(Debug, Serialize)]
 pub struct PlayerSource {
     pub url: String,
@@ -1066,14 +959,12 @@ pub struct PlayerSource {
     pub via: String,
 }
 
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Progress {
     pub task_id: String,
     pub downloaded: u64,
     pub total: Option<u64>,
 }
-
 
 pub async fn download_start(
     state: &AppState,
@@ -1082,12 +973,16 @@ pub async fn download_start(
     on_progress: ProgressFn,
 ) -> Result<String, String> {
     if is_cloud_provider(&track.provider) {
-        let client = track_cloud_client(state, &track.provider)?;
+        let client = track_cloud_client(state, &track.provider).inspect_err(|error| {
+            let failure = record_cloud_init_failure(state, &track, error.clone());
+            state.host.failed(&[failure]);
+        })?;
         let task_id = cloud_download_task_id(state, &track);
         let state = state.strong();
         let id = task_id.clone();
         tokio::spawn(async move {
-            let outcome = download_cloud_track(&state, &client, &track, &id, None, Some(on_progress)).await;
+            let outcome =
+                download_cloud_track(&state, &client, &track, &id, None, Some(on_progress)).await;
             if let Some(failure) = outcome.failure {
                 state.host.failed(&[failure]);
             }
@@ -1103,37 +998,52 @@ pub async fn download_start(
     let task_id = format!("t{}-{}", seq, track.id);
     let tid = task_id.clone();
 
-    let http = state.http.clone();
-    let storage = state.storage.clone();
-    let downloader = state.downloader.clone();
-    let provider = p.clone();
-    let host = state.host.clone();
+    let state = state.strong();
 
     tokio::spawn(async move {
         let outcome = download_one_local(
-            http,
-            storage,
-            downloader,
-            provider,
+            &state,
+            p,
             track,
             q,
             dir,
-            tid,
-            Some(on_progress),
+            Transfer {
+                task_id: tid,
+                on_progress: Some(on_progress),
+            },
         )
         .await;
         if let Some(f) = outcome.failure {
-            let _ = host.failed(std::slice::from_ref(&f));
+            state.host.failed(std::slice::from_ref(&f));
         }
     });
 
     Ok(task_id)
 }
 
+fn record_cloud_init_failure(state: &AppState, track: &Track, error: String) -> FailedDownload {
+    let (quality, _) = s3_audio_format(&track.id);
+    let failure = failure_record(
+        track,
+        quality,
+        "local",
+        "",
+        "",
+        vec![FailedPart {
+            part: "audio".into(),
+            error,
+        }],
+    );
+    let _ = state.storage.upsert_download_failure(&failure);
+    failure
+}
+
 fn cloud_download_task_id(state: &AppState, track: &Track) -> String {
     let seq = state.task_seq.fetch_add(1, Ordering::Relaxed);
     let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     format!("cloud-{timestamp}-{seq}-{}", track.id)
 }
 
@@ -1151,15 +1061,23 @@ async fn download_cloud_track(
     let result = if let Some(path) = existing {
         Ok(path)
     } else {
-        let _ = state.storage.insert_download(task_id, track, quality, "", 0, "running");
-        let destination = track.id.rsplit_once('.')
+        let _ = state
+            .storage
+            .insert_download(task_id, track, quality, "", 0, "running");
+        let destination = track
+            .id
+            .rsplit_once('.')
             .filter(|_| is_audio_key(&track.id))
             .ok_or_else(|| "曲目路径必须指向音频文件".to_owned())
-            .and_then(|(_, ext)| local_music::reserve_download(state, track, &ext.to_ascii_lowercase()));
+            .and_then(|(_, ext)| {
+                local_music::reserve_download(state, track, &ext.to_ascii_lowercase())
+            });
         match destination {
             Ok(path) => {
                 if let Some(source) = playback_cache::wait_for_audio(state, track).await {
-                    if let Ok(copy) = tinymusic_core::download::copy_cached_file(&source, &path, false).await {
+                    if let Ok(copy) =
+                        tinymusic_core::download::copy_cached_file(&source, &path, false).await
+                    {
                         cached = Some((source, copy));
                     }
                 }
@@ -1168,11 +1086,20 @@ async fn download_cloud_track(
                 } else {
                     let id = task_id.to_owned();
                     let result = client
-                        .download_object(&track.id, &path, false, Box::new(move |downloaded, total| {
-                            if let Some(progress) = &on_progress {
-                                let _ = progress(Progress { task_id: id.clone(), downloaded, total });
-                            }
-                        }))
+                        .download_object(
+                            &track.id,
+                            &path,
+                            false,
+                            Box::new(move |downloaded, total| {
+                                if let Some(progress) = &on_progress {
+                                    progress(Progress {
+                                        task_id: id.clone(),
+                                        downloaded,
+                                        total,
+                                    });
+                                }
+                            }),
+                        )
                         .await
                         .map_err(|e| e.to_string());
                     if let (Err(_), Some(parent)) = (&result, path.parent()) {
@@ -1191,35 +1118,62 @@ async fn download_cloud_track(
                 None => download_cloud_sidecars(client, &track.id, &path).await,
             };
             let location = path.to_string_lossy().into_owned();
-            let bytes = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
-            let _ = state.storage.insert_download(task_id, track, quality, &location, bytes, "done");
+            let bytes = std::fs::metadata(&path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            let _ = state
+                .storage
+                .insert_download(task_id, track, quality, &location, bytes, "done");
             let _ = local_music::remember_download(state, &path);
             (location, parts)
         }
         Err(error) => {
-            let _ = state.storage.update_download(task_id, &format!("failed: {error}"), 0);
-            (String::new(), vec![FailedPart { part: "audio".into(), error }])
+            let _ = state
+                .storage
+                .update_download(task_id, &format!("failed: {error}"), 0);
+            (
+                String::new(),
+                vec![FailedPart {
+                    part: "audio".into(),
+                    error,
+                }],
+            )
         }
     };
     let failure = if parts.is_empty() {
-        let _ = state.storage.remove_download_failure(&failure_id("local", track));
+        let _ = state
+            .storage
+            .remove_download_failure(&failure_id("local", track));
         None
     } else {
         let failure = failure_record(track, quality, "local", "", &location, parts);
         let _ = state.storage.upsert_download_failure(&failure);
         Some(failure)
     };
-    TrackOutcome { ok: !location.is_empty(), location, failure }
+    TrackOutcome {
+        ok: !location.is_empty(),
+        location,
+        failure,
+    }
 }
 
 async fn copy_cached_sidecars(source: &Path, target: &Path) -> Vec<FailedPart> {
     let mut failed = Vec::new();
-    for (part, extensions) in [("lyrics", &["lrc"][..]), ("cover", &["jpg", "jpeg", "png", "webp"][..])] {
+    for (part, extensions) in SIDECARS {
         for ext in extensions {
             let source = source.with_extension(ext);
             if source.is_file() {
-                if let Err(error) = tinymusic_core::download::copy_cached_file(&source, &target.with_extension(ext), true).await {
-                    failed.push(FailedPart { part: part.into(), error: error.to_string() });
+                if let Err(error) = tinymusic_core::download::copy_cached_file(
+                    &source,
+                    &target.with_extension(ext),
+                    true,
+                )
+                .await
+                {
+                    failed.push(FailedPart {
+                        part: part.into(),
+                        error: error.to_string(),
+                    });
                 }
                 break;
             }
@@ -1231,23 +1185,44 @@ async fn copy_cached_sidecars(source: &Path, target: &Path) -> Vec<FailedPart> {
 async fn download_cloud_sidecars(client: &CloudLibrary, key: &str, path: &Path) -> Vec<FailedPart> {
     let folder = key.rfind('/').map_or("", |end| &key[..=end]);
     let entries = match client.list_keys_all(folder).await {
-        Ok(keys) => keys.into_iter().map(|key| (key.to_lowercase(), key)).collect::<Vec<_>>(),
-        Err(error) => return vec!["lyrics", "cover"].into_iter().map(|part| FailedPart {
-            part: part.into(), error: error.to_string()
-        }).collect(),
+        Ok(keys) => keys
+            .into_iter()
+            .map(|key| (key.to_lowercase(), key))
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            return SIDECARS
+                .into_iter()
+                .map(|(part, _)| FailedPart {
+                    part: part.into(),
+                    error: error.to_string(),
+                })
+                .collect()
+        }
     };
     let stem = key.rsplit_once('.').map_or(key, |(stem, _)| stem);
     let mut failed = Vec::new();
-    for (part, extensions) in [("lyrics", &["lrc"][..]), ("cover", &["jpg", "jpeg", "png", "webp"][..])] {
-        let Some(remote) = find_sibling(&entries, stem, extensions) else { continue };
+    for (part, extensions) in SIDECARS {
+        let Some(remote) = find_sibling(&entries, stem, extensions) else {
+            continue;
+        };
         let ext = remote.rsplit_once('.').unwrap().1.to_ascii_lowercase();
-        if let Err(error) = client.download_object(&remote, &path.with_extension(ext), true, Box::new(|_, _| {})).await {
-            failed.push(FailedPart { part: part.into(), error: error.to_string() });
+        if let Err(error) = client
+            .download_object(
+                &remote,
+                &path.with_extension(ext),
+                true,
+                Box::new(|_, _| {}),
+            )
+            .await
+        {
+            failed.push(FailedPart {
+                part: part.into(),
+                error: error.to_string(),
+            });
         }
     }
     failed
 }
-
 
 /// 音质档位的高低，用来判断本地文件能不能顶替当前选择
 pub fn quality_rank(q: Quality) -> u8 {
@@ -1261,38 +1236,6 @@ pub fn quality_rank(q: Quality) -> u8 {
     }
 }
 
-
-/// 网盘文件按后缀推断显示格式；不解码、不探测，只用于 UI 文案。
-pub fn s3_audio_format(key: &str) -> (Quality, AudioFormat) {
-    let lower = key.to_ascii_lowercase();
-    let (codec, lossless, quality) = if lower.ends_with(".flac") {
-        (Codec::Flac, true, Quality::Lossless)
-    } else if lower.ends_with(".mp3") {
-        (Codec::Mp3, false, Quality::Standard)
-    } else if lower.ends_with(".m4a") || lower.ends_with(".mp4") || lower.ends_with(".aac") {
-        (Codec::Aac, false, Quality::Standard)
-    } else if lower.ends_with(".ogg") {
-        (Codec::Ogg, false, Quality::Standard)
-    } else if lower.ends_with(".wav") {
-        (Codec::Wav, true, Quality::Lossless)
-    } else {
-        return (Quality::Standard, AudioFormat::default());
-    };
-    (
-        quality,
-        AudioFormat {
-            codec,
-            bitrate_kbps: None,
-            sample_rate_hz: None,
-            bits_per_sample: None,
-            channels: None,
-            lossless,
-            verified: false,
-        },
-    )
-}
-
-
 /// 下载/上传扩展名以实际格式为准；格式未知时才退回 Content-Type。
 pub fn actual_ext(info: &StreamInfo) -> &'static str {
     if info.format.codec == tinymusic_core::model::Codec::Unknown {
@@ -1301,7 +1244,6 @@ pub fn actual_ext(info: &StreamInfo) -> &'static str {
         info.format.extension()
     }
 }
-
 
 pub fn ext_for(content_type: &str) -> &'static str {
     let ct = content_type.to_ascii_lowercase();
@@ -1316,7 +1258,6 @@ pub fn ext_for(content_type: &str) -> &'static str {
     }
 }
 
-
 pub fn download_list(state: &AppState) -> Result<Vec<DownloadRow>, String> {
     let mut rows = state.storage.list_downloads().map_err(|e| e.to_string())?;
     // iOS 的沙盒容器路径会随重装/更新变化，库里存的是当时的绝对路径。
@@ -1326,7 +1267,6 @@ pub fn download_list(state: &AppState) -> Result<Vec<DownloadRow>, String> {
     }
     Ok(rows)
 }
-
 
 /// 把库里的下载路径修到当前环境下真实存在的位置。
 fn resolve_download_path(stored: &str, download_dir: &std::path::Path) -> String {
@@ -1350,17 +1290,16 @@ fn local_download(state: &AppState, provider: &str, id: &str) -> Option<(Downloa
 }
 
 fn local_audio_path(state: &AppState, provider: &str, id: &str) -> Option<PathBuf> {
-    local_download(state, provider, id).map(|(_, path)| path)
+    local_download(state, provider, id)
+        .map(|(_, path)| path)
         .or_else(|| playback_cache::cached_audio(state, provider, id))
 }
-
 
 pub fn download_clear(state: &AppState) -> Result<(), String> {
     state.storage.clear_downloads().map_err(|e| e.to_string())
 }
 
 // ---------- 下载失败记录 / 手动重试 ----------
-
 
 /// 下载不完整的曲目列表（音频 / 歌词 / 封面里哪部分失败、为什么失败）
 pub fn download_failures(state: &AppState) -> Result<Vec<FailedDownload>, String> {
@@ -1370,7 +1309,6 @@ pub fn download_failures(state: &AppState) -> Result<Vec<FailedDownload>, String
         .map_err(|e| e.to_string())
 }
 
-
 /// 忽略一条失败记录（不删已经下好的文件）
 pub fn download_failure_dismiss(state: &AppState, id: String) -> Result<(), String> {
     state
@@ -1379,14 +1317,12 @@ pub fn download_failure_dismiss(state: &AppState, id: String) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 
-
 pub fn download_failures_clear(state: &AppState) -> Result<(), String> {
     state
         .storage
         .clear_download_failures()
         .map_err(|e| e.to_string())
 }
-
 
 /// 无损文件不写 ID3，本地封面没有落点
 pub fn is_lossless_path(path: &std::path::Path) -> bool {
@@ -1398,7 +1334,6 @@ pub fn is_lossless_path(path: &std::path::Path) -> bool {
         Some("flac") | Some("wav")
     )
 }
-
 
 /// 音频已经下好，只补本地的歌词 / 封面（不重新下音频）
 pub async fn repair_local_extras(
@@ -1460,7 +1395,6 @@ pub async fn repair_local_extras(
     left
 }
 
-
 /// 网盘音频已经传好，只补歌词 / 封面对象
 pub async fn repair_s3_extras(
     http: Arc<HttpClient>,
@@ -1505,7 +1439,6 @@ pub async fn repair_s3_extras(
     left
 }
 
-
 /// 重试结束后更新失败记录：补全了就删掉，没补全就原地更新
 pub fn finish_repair(storage: &Storage, f: &FailedDownload, left: Vec<FailedPart>) {
     if left.is_empty() {
@@ -1517,7 +1450,6 @@ pub fn finish_repair(storage: &Storage, f: &FailedDownload, left: Vec<FailedPart
         let _ = storage.upsert_download_failure(&updated);
     }
 }
-
 
 /// 手动重试：只补失败的部分。
 ///
@@ -1540,9 +1472,13 @@ pub async fn download_retry_failed(
         };
         let q = Quality::from_str(&f.quality);
         if f.target == "local" && is_cloud_provider(&f.track.provider) {
-            let Ok(client) = track_cloud_client(state, &f.track.provider) else { continue };
+            let Ok(client) = track_cloud_client(state, &f.track.provider) else {
+                continue;
+            };
             let (id, existing) = match local_download(state, &f.track.provider, &f.track.id) {
-                Some((row, path)) if !f.parts.iter().any(|part| part.part == "audio") => (row.task_id, Some(path)),
+                Some((row, path)) if !f.parts.iter().any(|part| part.part == "audio") => {
+                    (row.task_id, Some(path))
+                }
                 _ => (cloud_download_task_id(state, &f.track), None),
             };
             download_cloud_track(state, &client, &f.track, &id, existing, None).await;
@@ -1553,8 +1489,7 @@ pub async fn download_retry_failed(
             let Ok(s3) = track_cloud_client(state, &f.track.provider) else {
                 continue;
             };
-            if let Ok(target) =
-                tinymusic_core::library::copy_into_favorites(&s3, &f.track.id).await
+            if let Ok(target) = tinymusic_core::library::copy_into_favorites(&s3, &f.track.id).await
             {
                 remember_favorite_copy(state, &f.track, &target);
                 let _ = state.storage.remove_download_failure(&f.id);
@@ -1565,27 +1500,26 @@ pub async fn download_retry_failed(
             Ok(p) => p,
             Err(_) => continue,
         };
-        let audio_broken =
-            f.parts.iter().any(|p| p.part == "audio") || f.location.is_empty();
+        let audio_broken = f.parts.iter().any(|p| p.part == "audio") || f.location.is_empty();
 
         if f.target == "s3" {
-            let Ok(s3) = s3_client(&state) else {
+            let Ok(s3) = s3_client(state) else {
                 continue;
             };
             if audio_broken {
                 let seq = state.task_seq.fetch_add(1, Ordering::Relaxed);
                 let task_id = format!("rt{}-{}", seq, f.track.id);
                 let outcome = upload_one_s3(
-                    state.http.clone(),
-                    state.storage.clone(),
-                    state.downloader.clone(),
+                    state,
                     provider,
                     s3,
                     f.track.clone(),
                     q,
                     f.playlist.clone(),
-                    task_id,
-                    None,
+                    Transfer {
+                        task_id,
+                        on_progress: None,
+                    },
                 )
                 .await;
                 if outcome.failure.is_none() {
@@ -1610,15 +1544,15 @@ pub async fn download_retry_failed(
             let seq = state.task_seq.fetch_add(1, Ordering::Relaxed);
             let task_id = format!("rt{}-{}", seq, f.track.id);
             let outcome = download_one_local(
-                state.http.clone(),
-                state.storage.clone(),
-                state.downloader.clone(),
+                state,
                 provider,
                 f.track.clone(),
                 q,
                 dir.clone(),
-                task_id,
-                None,
+                Transfer {
+                    task_id,
+                    on_progress: None,
+                },
             )
             .await;
             if outcome.failure.is_none() {
@@ -1633,15 +1567,15 @@ pub async fn download_retry_failed(
             let seq = state.task_seq.fetch_add(1, Ordering::Relaxed);
             let task_id = format!("rt{}-{}", seq, f.track.id);
             let outcome = download_one_local(
-                state.http.clone(),
-                state.storage.clone(),
-                state.downloader.clone(),
+                state,
                 provider,
                 f.track.clone(),
                 q,
                 dir.clone(),
-                task_id,
-                None,
+                Transfer {
+                    task_id,
+                    on_progress: None,
+                },
             )
             .await;
             if outcome.failure.is_none() {
@@ -1660,11 +1594,7 @@ pub async fn download_retry_failed(
         .map_err(|e| e.to_string())
 }
 
-
-pub fn favorite_add(
-    state: &AppState,
-    track: Track,
-) -> Result<(), String> {
+pub fn favorite_add(state: &AppState, track: Track) -> Result<(), String> {
     state
         .storage
         .add_favorite(&track)
@@ -1675,12 +1605,11 @@ pub fn favorite_add(
     let track2 = track.clone();
     tokio::spawn(async move {
         if let Some(f) = sync_favorite_track(&st, &track2).await {
-            let _ = host.failed(std::slice::from_ref(&f));
+            host.failed(std::slice::from_ref(&f));
         }
     });
     Ok(())
 }
-
 
 /// 取消喜欢：删掉「喜欢」目录里那份副本（只在这个目录里删，绝不碰歌单原文件）。
 ///
@@ -1721,7 +1650,6 @@ pub async fn delete_cloud_favorite(state: &AppState, track: &Track) {
     }
 }
 
-
 pub fn favorite_remove(
     state: &AppState,
     provider: String,
@@ -1750,10 +1678,11 @@ pub fn favorite_remove(
         .into_iter()
         .filter(|t| {
             (t.provider == provider && t.id == id)
-                || (t.provider == provider && same_song
-                    .as_ref()
-                    .map(|k| *k == tinymusic_core::library::favorite_dedupe_key(t))
-                    .unwrap_or(false))
+                || (t.provider == provider
+                    && same_song
+                        .as_ref()
+                        .map(|k| *k == tinymusic_core::library::favorite_dedupe_key(t))
+                        .unwrap_or(false))
         })
         .collect();
     if targets.is_empty() {
@@ -1775,11 +1704,9 @@ pub fn favorite_remove(
     Ok(())
 }
 
-
 pub fn favorite_list(state: &AppState) -> Result<Vec<Track>, String> {
     state.storage.list_favorites().map_err(|e| e.to_string())
 }
-
 
 /// 是否已收藏。
 ///
@@ -1812,7 +1739,6 @@ pub fn favorite_check(
         .any(|t| t.provider == provider && tinymusic_core::library::favorite_dedupe_key(t) == key))
 }
 
-
 /// 从网盘拉取「喜欢」：只认「喜欢」目录里的实际音频，不再读写 favorites.json。
 ///
 /// 歌单里删掉的歌不会因为 JSON 没同步而继续挂在喜欢里（之前的 bug 就是这么来的）。
@@ -1824,12 +1750,15 @@ pub async fn favorites_pull(state: &AppState) -> Result<Vec<Track>, String> {
     tinymusic_core::library::pull_favorites(&client, &state.storage).await
 }
 
-
 pub fn settings_set(state: &AppState, settings: Settings) -> Result<(), String> {
     update_settings(state, settings, [false; 3])
 }
 
-fn update_settings(state: &AppState, mut settings: Settings, keep: [bool; 3]) -> Result<(), String> {
+fn update_settings(
+    state: &AppState,
+    mut settings: Settings,
+    keep: [bool; 3],
+) -> Result<(), String> {
     let _music_guard = state.music_lock.lock().unwrap();
     normalize_settings(&mut settings);
     let current = state.settings_snapshot();
@@ -1838,6 +1767,7 @@ fn update_settings(state: &AppState, mut settings: Settings, keep: [bool; 3]) ->
         settings.music_dir = current.music_dir;
     } else if settings.music_dir != current.music_dir {
         local_music::ensure_root(Path::new(&settings.music_dir))?;
+        local_music::clean_signed_covers(Path::new(&settings.music_dir))?;
     }
     if settings.cache_dir.trim().is_empty() {
         settings.cache_dir = playback_cache::default_dir(&state.config_dir);
@@ -1853,7 +1783,6 @@ fn update_settings(state: &AppState, mut settings: Settings, keep: [bool; 3]) ->
     commit_settings(state, settings)
 }
 
-
 /// 只改默认音质（播放器菜单用），避免覆盖其他设置。
 pub fn quality_set(state: &AppState, quality: String) -> Result<String, String> {
     let q = Quality::parse(&quality).ok_or_else(|| "未知音质".to_string())?;
@@ -1867,7 +1796,6 @@ pub fn quality_set(state: &AppState, quality: String) -> Result<String, String> 
     commit_settings(state, settings)?;
     Ok(q.as_str().to_string())
 }
-
 
 /// 六个档位的全局可用性。前三个可播；高级三档当前只有说明。
 pub fn quality_capabilities() -> Vec<QualityCapability> {
@@ -1900,7 +1828,6 @@ pub fn quality_capabilities() -> Vec<QualityCapability> {
 
 // ---------- 歌单 ----------
 
-
 pub async fn download_batch(
     state: &AppState,
     tracks: Vec<Track>,
@@ -1921,19 +1848,31 @@ pub async fn download_batch(
 
     for (i, track) in tracks.iter().enumerate() {
         // 进度先报「第 i 首 / 共 n 首」的起步态，界面能看出在动
-        let _ = on_progress(Progress {
+        on_progress(Progress {
             task_id: format!("batch-{}-{}", i, track.id),
             downloaded: i as u64,
             total: Some(total_n as u64),
         });
 
         if is_cloud_provider(&track.provider) {
-            let Ok(client) = track_cloud_client(state, &track.provider) else {
-                failed += 1;
-                continue;
+            let client = match track_cloud_client(state, &track.provider) {
+                Ok(client) => client,
+                Err(error) => {
+                    failures.push(record_cloud_init_failure(state, track, error));
+                    failed += 1;
+                    continue;
+                }
             };
             let task_id = cloud_download_task_id(state, track);
-            let outcome = download_cloud_track(state, &client, track, &task_id, None, Some(on_progress.clone())).await;
+            let outcome = download_cloud_track(
+                state,
+                &client,
+                track,
+                &task_id,
+                None,
+                Some(on_progress.clone()),
+            )
+            .await;
             if outcome.ok {
                 ids.push(task_id);
             } else {
@@ -1953,15 +1892,15 @@ pub async fn download_batch(
         let seq = state.task_seq.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("b{}-{}", seq, track.id);
         let outcome = download_one_local(
-            state.http.clone(),
-            state.storage.clone(),
-            state.downloader.clone(),
+            state,
             p.clone(),
             track.clone(),
             q,
             dir.clone(),
-            task_id.clone(),
-            Some(on_progress.clone()),
+            Transfer {
+                task_id: task_id.clone(),
+                on_progress: Some(on_progress.clone()),
+            },
         )
         .await;
 
@@ -1975,13 +1914,13 @@ pub async fn download_batch(
         }
     }
 
-    let _ = on_progress(Progress {
+    on_progress(Progress {
         task_id: "batch-done".into(),
         downloaded: ids.len() as u64,
         total: Some(total_n as u64),
     });
     if !failures.is_empty() {
-        let _ = state.host.failed(&failures);
+        state.host.failed(&failures);
     }
     if ids.is_empty() && failed > 0 {
         return Err(format!("{} 首全部失败（可能都不可用）", failed));
@@ -1989,15 +1928,12 @@ pub async fn download_batch(
     Ok(ids)
 }
 
-
 pub use tinymusic_core::library::S3PlaylistInfo;
 
-
 pub async fn s3_test(state: &AppState) -> Result<String, String> {
-    let s3 = s3_client(&state)?;
+    let s3 = s3_client(state)?;
     s3.test().await.map_err(|e| e.to_string())
 }
-
 
 pub use tinymusic_core::library::{
     find_sibling, is_playlist_folder, is_root_key, key_under_prefix, parse_track_filename,
@@ -2082,33 +2018,8 @@ pub async fn s3_playlist_tracks(
 /// 删除网盘歌单：连同云端文件一起删
 pub async fn s3_playlist_purge(state: &AppState, name: String) -> Result<(), String> {
     let client = s3_client(state)?;
-    let name = match &client {
-        CloudLibrary::WebDav(..) => name,
-        CloudLibrary::S3(_) => sanitize_playlist_name(&name)?,
-    };
-    if name == FAVORITES_PLAYLIST {
-        return Err("网盘「喜欢」是保留目录，不能在这里删除".into());
-    }
-    if name == ROOT_PLAYLIST_LABEL {
-        return Err("「未分类」是根目录，不能整组删除".into());
-    }
-    if let CloudLibrary::WebDav(webdav, _) = &client {
-        return webdav.delete_playlist(&name).await.map_err(|error| error.to_string());
-    }
-    let folder = playlist_prefix(&client.normalized_prefix(), &name);
-    let keys = client.list_keys(&folder).await.map_err(|e| e.to_string())?;
-    for key in keys {
-        client
-            .delete_object(&key)
-            .await
-            .map_err(|e| format!("删除 {} 失败：{}", key, e))?;
-    }
-    state
-        .storage
-        .remove_s3_playlist(&name)
-        .map_err(|e| e.to_string())
+    tinymusic_core::library::purge_s3_playlist(&client, &state.storage, &name).await
 }
-
 
 #[derive(Serialize)]
 pub struct PlaylistRename {
@@ -2126,7 +2037,7 @@ pub async fn playlist_rename_report(
 ) -> Result<PlaylistRename, String> {
     let settings = state.settings_snapshot();
     let root = PathBuf::from(&settings.music_dir);
-    let client = cloud_client_for_settings(state, settings)?;
+    let client = cloud_client_for_settings(state, settings.clone())?;
     let mut moves = Vec::new();
     let result = tinymusic_core::library::rename_playlist(
         &client,
@@ -2135,16 +2046,23 @@ pub async fn playlist_rename_report(
         &new,
         |from, to| {
             moves.push((from.to_owned(), to.to_owned()));
-            local_music::rekey_favorites(state, &root, client.provider(), from, to)
-                .map_err(|e| format!("网盘已移动「{from}」，更新本地喜欢失败：{e}"))
+            let downloads = state.storage.rekey_downloads(client.provider(), from, to);
+            let favorites = local_music::rekey_favorites(state, &root, client.provider(), from, to);
+            downloads.map_err(|e| format!("网盘已移动「{from}」，更新下载记录失败：{e}"))?;
+            favorites.map_err(|e| format!("网盘已移动「{from}」，更新本地喜欢失败：{e}"))
         },
     )
     .await;
-    let (name, error) = match result {
+    let (name, mut error) = match result {
         Ok(name) => (name, None),
         Err(error) if moves.is_empty() => return Err(error),
         Err(error) => (new, Some(error)),
     };
+    // 包括 S3 部分移动后返回错误的情况，只处理实际成功的部分。
+    if let Err(e) = playback_cache::rekey(state, &settings, &client, &moves).await {
+        let warning = format!("更新播放缓存失败：{e}");
+        error = Some(error.map_or_else(|| warning.clone(), |msg| format!("{msg}；{warning}")));
+    }
     Ok(PlaylistRename {
         provider: client.provider(),
         name,
@@ -2170,21 +2088,36 @@ pub async fn s3_playlist_rename(
 /// 队列里的 s3 曲目可能来自几小时前的列表，内嵌的封面直链已经过期；
 /// 播放时重签一次，避免播放条/歌词页显示裂图。
 async fn local_cover(state: &AppState, path: &Path) -> Option<String> {
-    for (ext, mime) in [("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("png", "image/png"), ("webp", "image/webp")] {
+    for (ext, mime) in [
+        ("jpg", "image/jpeg"),
+        ("jpeg", "image/jpeg"),
+        ("png", "image/png"),
+        ("webp", "image/webp"),
+    ] {
         let cover = path.with_extension(ext);
-        if cover.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) {
+        if cover
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_file())
+        {
             return Some(state.proxy.register_file(cover, Some(mime.into())).await);
         }
     }
     None
 }
 
-pub async fn s3_cover(state: &AppState, key: String, provider: Option<String>) -> Result<Option<String>, String> {
+pub async fn s3_cover(
+    state: &AppState,
+    key: String,
+    provider: Option<String>,
+) -> Result<Option<String>, String> {
     if provider.as_deref() == Some(local_music::PROVIDER) {
         let path = local_music::path(state, &key)?;
         return Ok(local_cover(state, &path).await);
     }
-    if let Some(path) = provider.as_deref().and_then(|provider| local_audio_path(state, provider, &key)) {
+    if let Some(path) = provider
+        .as_deref()
+        .and_then(|provider| local_audio_path(state, provider, &key))
+    {
         if let Some(cover) = local_cover(state, &path).await {
             return Ok(Some(cover));
         }
@@ -2196,26 +2129,11 @@ pub async fn s3_cover(state: &AppState, key: String, provider: Option<String>) -
     Ok(tinymusic_core::library::signed_cover_for(&client, &key).await)
 }
 
-
 /// 删除歌单里的单曲（音频 + 同名歌词/封面）
 pub async fn s3_track_delete(state: &AppState, key: String) -> Result<(), String> {
-    if !is_audio_key(&key) {
-        return Err("曲目路径必须指向音频文件".into());
-    }
-    let client = s3_client(&state)?;
-    client
-        .delete_object(&key)
-        .await
-        .map_err(|e| e.to_string())?;
-    let stem = key.rsplit_once('.').map(|(a, _)| a).unwrap_or(key.as_str());
-    for ext in ["lrc", "jpg", "jpeg", "png", "webp"] {
-        let _ = client.delete_object(&format!("{}.{}", stem, ext)).await;
-    }
-    // 从网盘删掉的 S3 曲目，本地收藏缓存也要一起清掉（收藏只认「喜欢」目录）
-    let _ = state.storage.remove_favorite(client.provider(), &key);
-    Ok(())
+    let client = s3_client(state)?;
+    tinymusic_core::library::delete_s3_track(&client, &state.storage, &key).await
 }
-
 
 /// 按拖拽后的顺序保存歌单排序
 pub fn s3_playlists_reorder(state: &AppState, names: Vec<String>) -> Result<(), String> {
@@ -2228,26 +2146,10 @@ pub fn s3_playlists_reorder(state: &AppState, names: Vec<String>) -> Result<(), 
         .map_err(|e| e.to_string())
 }
 
-
 pub async fn s3_playlist_create(state: &AppState, name: String) -> Result<String, String> {
-    let name = sanitize_playlist_name(&name)?;
-    if name == ROOT_PLAYLIST_LABEL {
-        return Err(format!("「{}」是根目录专用名，换一个", ROOT_PLAYLIST_LABEL));
-    }
-    if state.settings_snapshot().webdav_enabled {
-        let CloudLibrary::WebDav(client, _) = s3_client(state)? else {
-            return Err("网盘协议已切换，请重试".into());
-        };
-        if name == FAVORITES_PLAYLIST {
-            return Err("该歌单名已保留，请换一个名称".into());
-        }
-        client.create_playlist(&name).await.map_err(|error| error.to_string())?;
-        return Ok(name);
-    }
     let client = s3_client(state)?;
     tinymusic_core::library::create_s3_playlist(&client, &state.storage, &name).await
 }
-
 
 /// 上传一个对象，失败自动重试（歌词 / 封面这种小对象单独走一遍）
 pub async fn put_object_retry(
@@ -2267,23 +2169,25 @@ pub async fn put_object_retry(
     .await
 }
 
-
 /// 网盘上传一首：取流 → 内存下载（顺带打标签）→ 上传音频 / 歌词 / 封面。
 ///
 /// 每一步都自动重试；仍然失败的部分写进 `download_failures`，
 /// 任务结束弹窗让用户手动重试。
-pub async fn upload_one_s3(
-    http: Arc<HttpClient>,
-    storage: Arc<Storage>,
-    downloader: Arc<Downloader>,
+async fn upload_one_s3(
+    state: &AppState,
     provider: Arc<dyn MusicProvider>,
     s3: CloudLibrary,
     track: Track,
     q: Quality,
     playlist: String,
-    task_id: String,
-    on_progress: Option<ProgressFn>,
+    Transfer {
+        task_id,
+        on_progress,
+    }: Transfer,
 ) -> TrackOutcome {
+    let storage = &state.storage;
+    let http = state.http.clone();
+    let downloader = &state.downloader;
     let _ = storage.insert_download(&task_id, &track, q, "", 0, "running");
 
     // 1) 取流
@@ -2353,7 +2257,7 @@ pub async fn upload_one_s3(
                         &extras,
                         Box::new(move |downloaded, total| {
                             if let Some(ch) = &ch {
-                                let _ = ch(Progress {
+                                ch(Progress {
                                     task_id: tid.clone(),
                                     downloaded,
                                     total,
@@ -2464,7 +2368,6 @@ pub async fn upload_one_s3(
     }
 }
 
-
 pub async fn s3_download(
     state: &AppState,
     track: Track,
@@ -2474,7 +2377,7 @@ pub async fn s3_download(
 ) -> Result<String, String> {
     let settings = state.settings_snapshot();
     let q = Quality::from_str(quality.as_deref().unwrap_or(&settings.default_quality));
-    let s3 = s3_client(&state)?;
+    let s3 = s3_client(state)?;
 
     let raw_playlist = playlist.unwrap_or_default();
     let playlist = if raw_playlist.trim().is_empty() {
@@ -2489,21 +2392,21 @@ pub async fn s3_download(
     let task_id = format!("s3-{}-{}", seq, track.id);
 
     let outcome = upload_one_s3(
-        state.http.clone(),
-        state.storage.clone(),
-        state.downloader.clone(),
+        state,
         p,
         s3,
         track,
         q,
         playlist.clone(),
-        task_id,
-        Some(on_progress),
+        Transfer {
+            task_id,
+            on_progress: Some(on_progress),
+        },
     )
     .await;
 
     if let Some(f) = &outcome.failure {
-        let _ = state.host.failed(std::slice::from_ref(&f));
+        state.host.failed(std::slice::from_ref(f));
     }
     if !playlist.is_empty() {
         let _ = state.storage.save_s3_playlist(&playlist);
@@ -2518,7 +2421,6 @@ pub async fn s3_download(
     }
 }
 
-
 pub async fn s3_download_batch(
     state: &AppState,
     tracks: Vec<Track>,
@@ -2531,7 +2433,7 @@ pub async fn s3_download_batch(
     }
     let settings = state.settings_snapshot();
     let q = Quality::from_str(quality.as_deref().unwrap_or(&settings.default_quality));
-    let s3 = s3_client(&state)?;
+    let s3 = s3_client(state)?;
 
     let raw_playlist = playlist.unwrap_or_default();
     let playlist = if raw_playlist.trim().is_empty() {
@@ -2546,7 +2448,7 @@ pub async fn s3_download_batch(
     let mut failed = 0usize;
 
     for (i, track) in tracks.iter().enumerate() {
-        let _ = on_progress(Progress {
+        on_progress(Progress {
             task_id: format!("batch-{}-{}", i, track.id),
             downloaded: i as u64,
             total: Some(total as u64),
@@ -2563,16 +2465,16 @@ pub async fn s3_download_batch(
         let seq = state.task_seq.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("s3b-{}-{}", seq, track.id);
         let outcome = upload_one_s3(
-            state.http.clone(),
-            state.storage.clone(),
-            state.downloader.clone(),
+            state,
             p,
             s3.clone(),
             track.clone(),
             q,
             playlist.clone(),
-            task_id,
-            None,
+            Transfer {
+                task_id,
+                on_progress: None,
+            },
         )
         .await;
 
@@ -2586,7 +2488,7 @@ pub async fn s3_download_batch(
         }
     }
 
-    let _ = on_progress(Progress {
+    on_progress(Progress {
         task_id: "batch-done".into(),
         downloaded: keys.len() as u64,
         total: Some(total as u64),
@@ -2596,7 +2498,7 @@ pub async fn s3_download_batch(
         let _ = state.storage.save_s3_playlist(&playlist);
     }
     if !failures.is_empty() {
-        let _ = state.host.failed(&failures);
+        state.host.failed(&failures);
     }
     if keys.is_empty() && failed > 0 {
         return Err(format!(
@@ -2608,7 +2510,6 @@ pub async fn s3_download_batch(
 }
 
 // ---------- 网盘完整性检测 ----------
-
 
 /// 网盘里一首歌缺了哪一部分
 #[derive(Debug, Clone, Serialize)]
@@ -2630,14 +2531,12 @@ pub struct S3IntegrityIssue {
     pub can_fix: bool,
 }
 
-
 #[derive(Debug, Clone, Serialize)]
 pub struct S3IntegrityReport {
     /// 实际检查了多少个条目（含只剩歌词/封面的残留）
     pub checked: u32,
     pub issues: Vec<S3IntegrityIssue>,
 }
-
 
 /// 补齐过程中逐步推给前端的进度：让列表能实时显示「正在补哪一个 / 谁好了 / 谁失败」
 #[derive(Debug, Clone, Serialize)]
@@ -2653,12 +2552,10 @@ pub struct S3FixProgress {
     pub total: u32,
 }
 
-
 pub struct S3SourceIndex {
     by_key: HashMap<String, Track>,
     by_stem: HashMap<String, Track>,
 }
-
 
 /// 上传记录 → 源曲目索引。
 ///
@@ -2687,11 +2584,9 @@ pub fn s3_source_index(storage: &Storage, bucket: &str) -> S3SourceIndex {
     S3SourceIndex { by_key, by_stem }
 }
 
-
 pub fn stem_of(key: &str) -> &str {
     key.rsplit_once('.').map(|(a, _)| a).unwrap_or(key)
 }
-
 
 pub fn is_image_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
@@ -2700,11 +2595,9 @@ pub fn is_image_key(key: &str) -> bool {
         .any(|e| lower.ends_with(e))
 }
 
-
 pub fn is_lrc_key(key: &str) -> bool {
     key.to_ascii_lowercase().ends_with(".lrc")
 }
-
 
 /// 常见的「整张专辑/文件夹一张图」文件名，别当成某首歌的封面去报缺音频
 pub fn is_folder_art(stem: &str) -> bool {
@@ -2714,7 +2607,6 @@ pub fn is_folder_art(stem: &str) -> bool {
         "cover" | "folder" | "album" | "albumart" | "album_art" | "front" | "artwork" | "thumb"
     )
 }
-
 
 /// 目录 → 歌单名（prefix 之下的一级目录；根目录里的散歌为空）
 pub fn folder_playlist(prefix: &str, folder: &str) -> String {
@@ -2729,7 +2621,6 @@ pub fn folder_playlist(prefix: &str, folder: &str) -> String {
             .to_string()
     }
 }
-
 
 /// 扫描网盘（整库或单个歌单），找出缺音频 / 歌词 / 封面的条目
 pub async fn check_s3_integrity(
@@ -2748,19 +2639,19 @@ pub async fn check_s3_integrity(
             }
         }
     };
-    let keys = s3
-        .list_keys_all(&scope)
-        .await
-        .map_err(|e| e.to_string())?;
+    let keys = s3.list_keys_all(&scope).await.map_err(|e| e.to_string())?;
     let sources = s3_source_index(storage, s3.bucket().unwrap_or_default());
     Ok(analyze_s3_keys(&keys, &prefix, &sources))
 }
 
-
 /// 纯逻辑：把对象清单按「目录 + 文件主干」分组，找缺失的部分。
 ///
 /// 抽出来是为了能不开网盘直接测：音频在、缺歌词/封面；只剩 sidecar 的算缺音频。
-pub fn analyze_s3_keys(keys: &[String], prefix: &str, sources: &S3SourceIndex) -> S3IntegrityReport {
+pub fn analyze_s3_keys(
+    keys: &[String],
+    prefix: &str,
+    sources: &S3SourceIndex,
+) -> S3IntegrityReport {
     // 目录 → 小写 stem → 这一组里有哪些文件
     #[derive(Default)]
     struct Group {
@@ -2842,7 +2733,6 @@ pub fn analyze_s3_keys(keys: &[String], prefix: &str, sources: &S3SourceIndex) -
     S3IntegrityReport { checked, issues }
 }
 
-
 /// 老上传记录没有封面地址：按「标题 + 歌手」搜一次，优先取同一个曲目 id
 pub async fn lookup_cover(state: &AppState, track: &Track) -> Option<String> {
     if track
@@ -2869,15 +2759,13 @@ pub async fn lookup_cover(state: &AppState, track: &Track) -> Option<String> {
         .and_then(|t| t.cover.clone())
 }
 
-
 pub async fn s3_integrity_check(
     state: &AppState,
     playlist: Option<String>,
 ) -> Result<S3IntegrityReport, String> {
-    let s3 = s3_client(&state)?;
+    let s3 = s3_client(state)?;
     check_s3_integrity(&state.storage, &s3, playlist.as_deref()).await
 }
-
 
 /// 补齐选中的条目：缺音频就整首重传，只缺歌词/封面就补对象。
 /// 返回补齐后重新扫描的结果。
@@ -2887,7 +2775,7 @@ pub async fn s3_integrity_fix(
     ids: Vec<String>,
     on_progress: S3FixFn,
 ) -> Result<S3IntegrityReport, String> {
-    let s3 = s3_client(&state)?;
+    let s3 = s3_client(state)?;
     let report = check_s3_integrity(&state.storage, &s3, playlist.as_deref()).await?;
     let sources = s3_source_index(&state.storage, s3.bucket().unwrap_or_default());
     let settings = state.settings_snapshot();
@@ -2897,7 +2785,7 @@ pub async fn s3_integrity_fix(
     for (i, id) in ids.iter().enumerate() {
         let Some(issue) = report.issues.iter().find(|x| &x.id == id) else {
             // 列表过期了（比如刚被别的设备补过）：当作已完成
-            let _ = on_progress(S3FixProgress {
+            on_progress(S3FixProgress {
                 id: id.clone(),
                 status: "done".into(),
                 missing: Vec::new(),
@@ -2907,7 +2795,7 @@ pub async fn s3_integrity_fix(
             });
             continue;
         };
-        let _ = on_progress(S3FixProgress {
+        on_progress(S3FixProgress {
             id: id.clone(),
             status: "running".into(),
             missing: issue.missing.clone(),
@@ -2916,9 +2804,8 @@ pub async fn s3_integrity_fix(
             total,
         });
 
-        let (missing, error) =
-            fix_integrity_issue(&state, &s3, &sources, issue, q).await;
-        let _ = on_progress(S3FixProgress {
+        let (missing, error) = fix_integrity_issue(state, &s3, &sources, issue, q).await;
+        on_progress(S3FixProgress {
             id: id.clone(),
             status: if missing.is_empty() { "done" } else { "failed" }.into(),
             missing,
@@ -2931,7 +2818,6 @@ pub async fn s3_integrity_fix(
     // 以重新扫描的结果为准（补齐中途失败 / 上传了但服务端仍看不到的都以它为准）
     check_s3_integrity(&state.storage, &s3, playlist.as_deref()).await
 }
-
 
 /// 补一条：缺音频就整首重传，只缺歌词/封面就补对象。
 /// 返回（仍然缺的部分, 错误说明）。
@@ -2970,26 +2856,23 @@ pub async fn fix_integrity_issue(
         let seq = state.task_seq.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("fx{}-{}", seq, track.id);
         let outcome = upload_one_s3(
-            state.http.clone(),
-            state.storage.clone(),
-            state.downloader.clone(),
+            state,
             provider,
             s3.clone(),
             track,
             q,
             issue.playlist.clone(),
-            task_id,
-            None,
+            Transfer {
+                task_id,
+                on_progress: None,
+            },
         )
         .await;
         return match outcome.failure {
             None => (Vec::new(), String::new()),
             Some(f) => (
                 f.parts.iter().map(|p| p.part.clone()).collect(),
-                f.parts
-                    .first()
-                    .map(|p| p.error.clone())
-                    .unwrap_or_default(),
+                f.parts.first().map(|p| p.error.clone()).unwrap_or_default(),
             ),
         };
     }
@@ -3008,6 +2891,83 @@ pub async fn fix_integrity_issue(
         left.iter().map(|p| p.part.clone()).collect(),
         left.first().map(|p| p.error.clone()).unwrap_or_default(),
     )
+}
+
+impl AppState {
+    /// 装配后端：桌面传 app_config_dir，mobile 传 Application Support；
+    /// `default_download_dir` 只在设置里还没有下载目录时使用。
+    pub async fn new(
+        config_dir: PathBuf,
+        default_download_dir: PathBuf,
+        host: Arc<dyn Host>,
+    ) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(&config_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        let _ = std::fs::remove_dir(config_dir.join("s3tmp"));
+
+        let http = Arc::new(HttpClient::new(700, 3));
+        let proxy = StreamProxy::start(http.clone())
+            .await
+            .map_err(|e| format!("启动本地流代理失败: {e}"))?;
+
+        let storage = Arc::new(
+            Storage::open(config_dir.join("tinymusic.db"))
+                .map_err(|e| format!("打开数据库失败: {e}"))?,
+        );
+        let has_settings_file = config_dir.join("settings.json").exists();
+        let path = config_dir.clone();
+        let mut settings = tokio::task::spawn_blocking(move || credentials::load(&path))
+            .await
+            .map_err(|e| e.to_string())??;
+        if settings.cache_dir.trim().is_empty() {
+            settings.cache_dir = playback_cache::default_dir(&config_dir);
+        }
+        // 第一次启动（没有 settings.json）时用平台约定的下载目录：
+        // 桌面是 ~/Music/TinyMusic，mobile 是 App 容器里的 Documents/TinyMusic。
+        if !has_settings_file || settings.download_dir.trim().is_empty() {
+            settings.download_dir = default_download_dir.to_string_lossy().to_string();
+        }
+        if settings.music_dir.trim().is_empty() {
+            settings.music_dir = default_download_dir.to_string_lossy().into_owned();
+        }
+        // iOS 的沙盒容器 UUID 会随重装变化，settings.json 里存的是旧容器的绝对路径。
+        // 这里把它改写到当前容器，否则新下载会写进一个"已经不存在于本次安装"的目录。
+        settings.download_dir = rebase_sandbox_path(
+            &settings.download_dir,
+            &default_download_dir.to_string_lossy(),
+        );
+        let _ = std::fs::create_dir_all(&settings.download_dir);
+
+        let state = Arc::new(AppState {
+            http: http.clone(),
+            providers: Vec::new(),
+            proxy,
+            storage,
+            downloader: Arc::new(Downloader::new(http)),
+            settings: Mutex::new(settings),
+            config_dir,
+            task_seq: AtomicU64::new(1),
+            music_lock: Mutex::new(()),
+            playback_cache: playback_cache::PlaybackCache::default(),
+            playback_prefetch: playback_prefetch::PlaybackPrefetch::default(),
+            host,
+            me: std::sync::OnceLock::new(),
+        });
+        let _ = state.me.set(Arc::downgrade(&state));
+        Ok(state)
+    }
+
+    /// 桌面托盘/前端「打开下载目录」等场景会用到的配置目录
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    /// 后台任务需要持有 Arc 时用它（装配时写入的弱引用）
+    pub fn strong(&self) -> Arc<AppState> {
+        self.me
+            .get()
+            .and_then(|w| w.upgrade())
+            .unwrap_or_else(|| panic!("AppState 尚未装配完成或已释放"))
+    }
 }
 
 #[cfg(test)]
@@ -3194,80 +3154,5 @@ mod tests {
         .await;
         assert!(res.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-}
-
-impl AppState {
-    /// 装配后端：桌面传 app_config_dir，mobile 传 Application Support；
-    /// `default_download_dir` 只在设置里还没有下载目录时使用。
-    pub async fn new(
-        config_dir: PathBuf,
-        default_download_dir: PathBuf,
-        host: Arc<dyn Host>,
-    ) -> Result<Arc<Self>, String> {
-        std::fs::create_dir_all(&config_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-        let _ = std::fs::remove_dir(config_dir.join("s3tmp"));
-
-        let http = Arc::new(HttpClient::new(700, 3));
-        let proxy = StreamProxy::start(http.clone())
-            .await
-            .map_err(|e| format!("启动本地流代理失败: {e}"))?;
-
-        let storage = Arc::new(
-            Storage::open(config_dir.join("tinymusic.db")).map_err(|e| format!("打开数据库失败: {e}"))?,
-        );
-        let has_settings_file = config_dir.join("settings.json").exists();
-        let path = config_dir.clone();
-        let mut settings = tokio::task::spawn_blocking(move || credentials::load(&path))
-            .await.map_err(|e| e.to_string())??;
-        if settings.cache_dir.trim().is_empty() {
-            settings.cache_dir = playback_cache::default_dir(&config_dir);
-        }
-        // 第一次启动（没有 settings.json）时用平台约定的下载目录：
-        // 桌面是 ~/Music/TinyMusic，mobile 是 App 容器里的 Documents/TinyMusic。
-        if !has_settings_file || settings.download_dir.trim().is_empty() {
-            settings.download_dir = default_download_dir.to_string_lossy().to_string();
-        }
-        if settings.music_dir.trim().is_empty() {
-            settings.music_dir = default_download_dir.to_string_lossy().into_owned();
-        }
-        // iOS 的沙盒容器 UUID 会随重装变化，settings.json 里存的是旧容器的绝对路径。
-        // 这里把它改写到当前容器，否则新下载会写进一个"已经不存在于本次安装"的目录。
-        settings.download_dir = rebase_sandbox_path(
-            &settings.download_dir,
-            &default_download_dir.to_string_lossy(),
-        );
-        let _ = std::fs::create_dir_all(&settings.download_dir);
-
-        let state = Arc::new(AppState {
-            http: http.clone(),
-            providers: Vec::new(),
-            proxy,
-            storage,
-            downloader: Arc::new(Downloader::new(http)),
-            settings: Mutex::new(settings),
-            config_dir,
-            task_seq: AtomicU64::new(1),
-            music_lock: Mutex::new(()),
-            playback_cache: playback_cache::PlaybackCache::default(),
-            playback_prefetch: playback_prefetch::PlaybackPrefetch::default(),
-            host,
-            me: std::sync::OnceLock::new(),
-        });
-        let _ = state.me.set(Arc::downgrade(&state));
-        Ok(state)
-    }
-
-    /// 桌面托盘/前端「打开下载目录」等场景会用到的配置目录
-    pub fn config_dir(&self) -> &Path {
-        &self.config_dir
-    }
-
-    /// 后台任务需要持有 Arc 时用它（装配时写入的弱引用）
-    pub fn strong(&self) -> Arc<AppState> {
-        self.me
-            .get()
-            .and_then(|w| w.upgrade())
-            .unwrap_or_else(|| panic!("AppState 尚未装配完成或已释放"))
     }
 }

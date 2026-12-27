@@ -294,15 +294,28 @@ async fn handle(
             match upstream.chunk().await {
                 Ok(Some(chunk)) => {
                     if sock.write_all(&chunk).await.is_err() {
-                        break; // 客户端断开（拖动进度条时会频繁发生），正常现象
+                        return Ok(()); // 客户端断开（拖动进度条时会频繁发生），正常现象
                     }
                 }
                 Ok(None) => break,
-                Err(_) => break,
+                Err(_) => return Ok(()),
             }
+        }
+        if len.is_some() {
+            finish_sized_stream(sock).await;
         }
     }
     Ok(())
+}
+
+/// Windows 上写完就 shutdown 可能让 WebView 的读取停在第一个 64 KiB。
+/// 只对有 Content-Length 的完整响应等待对端关闭。无长度的流靠 EOF 表示结束。
+async fn finish_sized_stream(_sock: &mut TcpStream) {
+    #[cfg(windows)]
+    {
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(1), _sock.read(&mut [0; 1])).await;
+    }
 }
 
 /// 把本地文件当流媒体发出去：支持 HEAD 与 `Range: bytes=a-b`。
@@ -442,6 +455,9 @@ async fn serve_file(
             }
         }
     }
+    if left == 0 {
+        finish_sized_stream(sock).await;
+    }
     Ok(())
 }
 
@@ -545,6 +561,32 @@ mod tests {
         assert_eq!(empty.content_length(), Some(0));
         assert_eq!(get(&http, &url, Some("bytes=0-")).await.status(), 416);
         let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn local_stream_crosses_multiple_buffers() {
+        let proxy = StreamProxy::start(client()).await.unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let data: Vec<_> = (0..720_044).map(|i| (i % 251) as u8).collect();
+        tokio::fs::write(file.path(), &data).await.unwrap();
+        let url = proxy
+            .register_file(file.path(), Some("audio/wav".into()))
+            .await;
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for offset in [0, 65_321, 458_195, 0] {
+            let response = http
+                .get(&url)
+                .header("range", format!("bytes={offset}-"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 206);
+            let body = response.bytes().await.unwrap();
+            assert_eq!(&body[..], &data[offset..]);
+        }
     }
 
     /// 文件被删掉时明确返回 404，而不是挂住

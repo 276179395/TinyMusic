@@ -58,6 +58,9 @@
 
   // ---- 设置（改动即保存） ----
   let s = $state<Settings>({
+    eq_enabled: false,
+    eq_gains: Array(10).fill(0),
+    eq_preamp: 0,
     download_dir: '',
     music_dir: '',
     cache_dir: '',
@@ -1074,10 +1077,6 @@
     font-size: 11px;
     line-height: 1.5;
     overflow-wrap: anywhere;
-  }
-
-  .st-status.bad {
-    color: var(--danger);
   }
 
   @media (max-width: 620px) {

@@ -41,7 +41,11 @@ impl Host for ServerHost {
 }
 
 fn unauthorized() -> Response {
-    (StatusCode::UNAUTHORIZED, Json(json!({ "error": "token 无效" }))).into_response()
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "token 无效" })),
+    )
+        .into_response()
 }
 
 async fn health(State(ctx): State<Ctx>) -> Response {
@@ -93,7 +97,10 @@ async fn call(
     let progress_map = ctx.progress.clone();
     let sink: ProgressFn = Arc::new(move |p: Progress| {
         if let Ok(mut m) = progress_map.lock() {
-            m.insert(p.task_id.clone(), serde_json::to_value(&p).unwrap_or(Value::Null));
+            m.insert(
+                p.task_id.clone(),
+                serde_json::to_value(&p).unwrap_or(Value::Null),
+            );
         }
     });
     let s3fix_slot = ctx.s3fix.clone();
@@ -105,11 +112,7 @@ async fn call(
 
     match dispatch::dispatch(&ctx.state, &cmd, args, Some(sink), Some(s3_sink)).await {
         Ok(v) => Json(json!({ "ok": true, "data": v })).into_response(),
-        Err(e) => (
-            StatusCode::OK,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
+        Err(e) => (StatusCode::OK, Json(json!({ "ok": false, "error": e }))).into_response(),
     }
 }
 
@@ -121,12 +124,7 @@ pub async fn start(
     token: String,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>, Arc<AppState>), String> {
     let errors = Arc::new(Mutex::new(Vec::new()));
-    let state = AppState::new(
-        config_dir,
-        download_dir,
-        Arc::new(ServerHost { errors }),
-    )
-    .await?;
+    let state = AppState::new(config_dir, download_dir, Arc::new(ServerHost { errors })).await?;
 
     let ctx = Ctx {
         state: state.clone(),

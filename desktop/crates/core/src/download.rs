@@ -22,12 +22,6 @@ pub(crate) async fn save_cloud_object(
     replace: bool,
     on_progress: ProgressFn,
 ) -> Result<PathBuf> {
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(Error::Http(format!(
-            "网盘下载返回 HTTP {}",
-            response.status().as_u16()
-        )));
-    }
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

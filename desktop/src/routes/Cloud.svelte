@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { renameQueueTracks } from '@tinymusic/shared/player/queue';
   import { onMount, untrack } from 'svelte';
   import { HugeiconsIcon } from '@hugeicons/svelte';
   import { api, type S3PlaylistInfo, type S3TrackRow, type PlaylistRename } from '../lib/api';
@@ -8,7 +9,7 @@
   import { showToast } from '../lib/toast.svelte';
   import { openMenuAt } from '../lib/contextmenu.svelte';
   import { refreshLocalFolders } from '../lib/localFolders.svelte';
-  import { player, playTrack, playNext, toggle, persistPlayback } from '../lib/player.svelte';
+  import { player, isCurrent, playTrack, playNext, toggle, persistPlayback, refreshTrackCover } from '../lib/player.svelte';
   import CloudSkeleton from '../components/CloudSkeleton.svelte';
   import FavoriteButton from '../components/FavoriteButton.svelte';
   import MorphIcon from '../components/MorphIcon.svelte';
@@ -132,21 +133,12 @@
     }
   }
 
-  function renameQueuedTracks({ provider, moves }: PlaylistRename) {
-    if (!moves.length) return;
-    const objects = new Map(moves);
-    const [from, to] = moves[0];
-    let changed = false;
-    for (const track of [...player.queue, player.current]) {
-      if (!track || track.provider !== provider) continue;
-      const next = provider === 'webdav' && track.id.startsWith(from)
-        ? to + track.id.slice(from.length)
-        : objects.get(track.id);
-      if (!next) continue;
-      track.id = next;
-      changed = true;
+  function renameQueuedTracks(report: PlaylistRename) {
+    const currentId = player.current?.id;
+    if (renameQueueTracks([...player.queue, player.current], report)) {
+      persistPlayback(true);
+      if (player.current && player.current.id !== currentId) void refreshTrackCover(player.current);
     }
-    if (changed) persistPlayback(true);
   }
 
   onMount(loadList);
@@ -183,11 +175,11 @@
 
   function playRow(i: number) {
     const r = rows[i];
-    if (player.current?.id === r.track.id) toggle();
+    if (isCurrent(r.track)) toggle();
     else void playTrack(r.track, tracks());
   }
 
-  const isPlaying = (key: string) => player.current?.id === key && player.status === 'playing';
+  const isPlaying = (row: S3TrackRow) => isCurrent(row.track) && player.playing;
 
   // 补齐结束后静默刷新当前歌单。
   $effect(() => {
@@ -300,8 +292,8 @@
     e.stopPropagation();
     openMenuAt(e.clientX, e.clientY, [
       {
-        label: isPlaying(r.key) ? t('暂停') : t('播放'),
-        icon: isPlaying(r.key) ? icons.pause : icons.play,
+        label: isPlaying(r) ? t('暂停') : t('播放'),
+        icon: isPlaying(r) ? icons.pause : icons.play,
         run: () => {
           const idx = rows.findIndex((x) => x.key === r.key);
           if (idx >= 0) playRow(idx);
@@ -534,7 +526,7 @@
         {#each rows as r, i (r.key)}
           <div
             class="s3row"
-            class:on={player.current?.id === r.key}
+            class:on={isCurrent(r.track)}
             role="group"
             ondblclick={(event) => {
               if (event.target instanceof Element && !event.target.closest('button')) playRow(i);
@@ -560,11 +552,11 @@
             </span>
             <button
               class="playbtn"
-              aria-label={isPlaying(r.key) ? t('暂停') : t('播放')}
+              aria-label={isPlaying(r) ? t('暂停') : t('播放')}
               onclick={() => playRow(i)}
             >
               <MorphIcon
-                icon={isPlaying(r.key) ? icons.pause : icons.play}
+                icon={isPlaying(r) ? icons.pause : icons.play}
                 size={ICON_SIZE.inline}
               />
             </button>

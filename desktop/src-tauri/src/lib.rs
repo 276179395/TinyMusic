@@ -27,7 +27,8 @@ fn portable_directory(name: &str) -> Option<std::path::PathBuf> {
     }
     let exe = std::env::current_exe().ok()?;
     #[cfg(target_os = "macos")]
-    let base = exe.ancestors()
+    let base = exe
+        .ancestors()
         .find(|path| path.extension().is_some_and(|ext| ext == "app"))
         .unwrap_or(&exe)
         .parent()?;
@@ -57,7 +58,6 @@ fn prepare_input_directory(config_dir: &std::path::Path) -> std::io::Result<std:
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
-
 
 /// 把后端事件转发到前端：桌面用 Tauri 事件总线（前端 `listen` 收到）
 struct AppHost {
@@ -94,7 +94,8 @@ async fn local_music_add(
 ) -> Result<Vec<Track>, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || tinymusic_app::local_music::add(&state, paths))
-        .await.map_err(|err| err.to_string())?
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -103,8 +104,11 @@ async fn local_music_migrate(
     legacy: Vec<tinymusic_app::local_music::Folder>,
 ) -> Result<Vec<tinymusic_app::local_music::Folder>, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || tinymusic_app::local_music::migrate(&state, legacy, tauri::is_dev()))
-        .await.map_err(|err| err.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        tinymusic_app::local_music::migrate(&state, legacy, tauri::is_dev())
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -113,9 +117,11 @@ async fn local_music_copy_library(
     destination: String,
 ) -> Result<String, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move ||
+    tauri::async_runtime::spawn_blocking(move || {
         tinymusic_app::local_music::copy_library(&state, std::path::Path::new(&destination))
-    ).await.map_err(|err| err.to_string())?
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 /// 以下命令带进度通道（Tauri Channel 只能在类型化命令里传），
@@ -197,7 +203,6 @@ fn set_window_theme(window: tauri::WebviewWindow, theme: Option<String>) -> Resu
     window.set_theme(t).map_err(|e| e.to_string())
 }
 
-
 /// 系统版本：玻璃材质要按系统降级（macOS 11/12 的 WKWebView 太旧，
 /// 模糊与 oklch 都靠不住，整页会用「边框材质」）。
 ///
@@ -277,13 +282,6 @@ fn open_release_page() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-// ---------- 网盘（S3）----------
-
-
-/// 根目录散歌在网盘页里的伪歌单名（不是真实目录，保留名不可用来建歌单）
-
-
-
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -291,7 +289,6 @@ fn show_main(app: &tauri::AppHandle) {
         let _ = w.set_focus();
     }
 }
-
 
 /// 托盘菜单文案：跟随界面语言（前端启动和切换语言时都会调 set_ui_language）
 fn tray_menu_for(app: &tauri::AppHandle, lang: &str) -> tauri::Result<Menu<tauri::Wry>> {
@@ -304,7 +301,13 @@ fn tray_menu_for(app: &tauri::AppHandle, lang: &str) -> tauri::Result<Menu<tauri
             "Quit TinyMusic",
         )
     } else {
-        ("显示主界面", "播放 / 暂停", "上一首", "下一首", "退出 TinyMusic")
+        (
+            "显示主界面",
+            "播放 / 暂停",
+            "上一首",
+            "下一首",
+            "退出 TinyMusic",
+        )
     };
     let show = MenuItem::with_id(app, "show", show_t, true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", toggle_t, true, None::<&str>)?;
@@ -345,7 +348,13 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
     #[cfg(target_os = "windows")]
     {
         builder = builder.on_tray_icon_event(|tray, event| {
-            if matches!(event, TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) {
+            if matches!(
+                event,
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
                 show_main(tray.app_handle());
             }
         });
@@ -356,14 +365,21 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
         let last_click = std::sync::Mutex::new(None::<std::time::Instant>);
         builder = builder.on_tray_icon_event(move |tray, event| {
             // Tauri 在 macOS 只提供单次点击事件。
-            if let TrayIconEvent::Click { button, button_state: MouseButtonState::Down, .. } = event {
+            if let TrayIconEvent::Click {
+                button,
+                button_state: MouseButtonState::Down,
+                ..
+            } = event
+            {
                 let mut last = last_click.lock().unwrap();
                 if button != MouseButton::Left {
                     *last = None;
                     return;
                 }
                 let now = std::time::Instant::now();
-                let double = last.take().is_some_and(|previous| now.duration_since(previous) <= Duration::from_millis(500));
+                let double = last.take().is_some_and(|previous| {
+                    now.duration_since(previous) <= Duration::from_millis(500)
+                });
                 if !double {
                     *last = Some(now);
                 }
@@ -386,7 +402,6 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-
 /// 界面语言变化时重画托盘菜单（前端 initI18n / setLanguage 会调用）
 #[tauri::command]
 fn set_ui_language(app: tauri::AppHandle, lang: String) -> Result<(), String> {
@@ -396,7 +411,6 @@ fn set_ui_language(app: tauri::AppHandle, lang: String) -> Result<(), String> {
     let menu = tray_menu_for(&app, &lang).map_err(|e| e.to_string())?;
     tray.set_menu(Some(menu)).map_err(|e| e.to_string())
 }
-
 
 /// 前端主动把窗口收进托盘（设置页/快捷键都能用）
 #[tauri::command]
@@ -421,12 +435,14 @@ pub fn run() {
                 app: app.handle().clone(),
             });
             let music_dir = portable_directory("Music").unwrap_or_else(|| {
-                if tauri::is_dev() { config_dir.join("dev").join("Music") } else { config_dir.join("Music") }
+                if tauri::is_dev() {
+                    config_dir.join("dev").join("Music")
+                } else {
+                    config_dir.join("Music")
+                }
             });
             let state = tauri::async_runtime::block_on(tinymusic_app::AppState::new(
-                config_dir,
-                music_dir,
-                host,
+                config_dir, music_dir, host,
             ))
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             println!("[tinymusic] 流代理: {}", state.proxy.base_url());

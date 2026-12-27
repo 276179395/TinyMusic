@@ -64,15 +64,10 @@ async fn local_music_is_persisted_and_only_registered_files_are_playable() {
     assert_eq!(response.status().as_u16(), 206);
     assert_eq!(response.headers()["content-type"], "audio/wav");
     assert_eq!(response.bytes().await.unwrap().as_ref(), &wave[..12]);
-    let mut prefetch = dispatch::dispatch(
-        &app,
-        "player_prefetch",
-        json!({"track": track}),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let mut prefetch =
+        dispatch::dispatch(&app, "player_prefetch", json!({"track": track}), None, None)
+            .await
+            .unwrap();
     for _ in 0..100 {
         if prefetch["state"] != "reading" {
             break;
@@ -91,12 +86,19 @@ async fn local_music_is_persisted_and_only_registered_files_are_playable() {
     assert_eq!(prefetch["state"], "done");
     assert_eq!(prefetch["read_bytes"], prefetch["total_bytes"]);
     let detail = dispatch::dispatch(
-        &app, "track_detail", json!({"provider": "local", "track": track}), None, None,
+        &app,
+        "track_detail",
+        json!({"provider": "local", "track": track}),
+        None,
+        None,
     )
     .await
     .unwrap();
     assert_eq!(detail["lyrics"][0]["text"], "测试歌词");
-    assert!(detail["track"]["cover"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+    assert!(detail["track"]["cover"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://127.0.0.1:"));
 
     let copy = dir.join("Music Copy");
     std::fs::create_dir(&copy).unwrap();
@@ -108,18 +110,42 @@ async fn local_music_is_persisted_and_only_registered_files_are_playable() {
     local_music::create_folder(&app, "工作").unwrap();
     assert!(local_music::change_folder(&app, "通勤", Some("工作")).is_err());
     let folders = local_music::change_folder(&app, "通勤", Some("路上")).unwrap();
-    assert_eq!(folders.iter().find(|folder| folder.id == "路上").unwrap().tracks.len(), 1);
+    assert_eq!(
+        folders
+            .iter()
+            .find(|folder| folder.id == "路上")
+            .unwrap()
+            .tracks
+            .len(),
+        1
+    );
     let folders = local_music::change_folder(&app, "路上", None).unwrap();
-    assert_eq!(folders.iter().map(|folder| folder.id.as_str()).collect::<Vec<_>>(), ["喜欢", "工作"]);
+    assert_eq!(
+        folders
+            .iter()
+            .map(|folder| folder.id.as_str())
+            .collect::<Vec<_>>(),
+        ["喜欢", "工作"]
+    );
     assert!(!copy.join("路上").exists());
-    let archived = std::fs::read_dir(copy.join(".tinymusic-trash")).unwrap()
-        .next().unwrap().unwrap().path();
+    let archived = std::fs::read_dir(copy.join(".tinymusic-trash"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     assert!(archived.join("路上/本地测试/track.json").is_file());
     assert!(copy.join("Local").join(&added[0].id).is_file());
 
-    dispatch::dispatch(&app, "local_music_remove", json!({"id": track["id"]}), None, None)
-        .await
-        .unwrap();
+    dispatch::dispatch(
+        &app,
+        "local_music_remove",
+        json!({"id": track["id"]}),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(app
         .storage
         .get_local_track_cache(track["id"].as_str().unwrap())
@@ -127,7 +153,9 @@ async fn local_music_is_persisted_and_only_registered_files_are_playable() {
         .is_none());
     assert!(local_music::library(&app).unwrap().is_empty());
     assert!(audio.is_file());
-    assert!(dispatch::dispatch(&app, "player_open", args, None, None).await.is_err());
+    assert!(dispatch::dispatch(&app, "player_open", args, None, None)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -159,7 +187,11 @@ async fn missing_cached_local_file_reports_not_found_and_can_be_removed() {
     );
 
     local_music::remove(&app, &track.id).unwrap();
-    assert!(app.storage.get_local_track_cache(&track.id).unwrap().is_none());
+    assert!(app
+        .storage
+        .get_local_track_cache(&track.id)
+        .unwrap()
+        .is_none());
     assert!(local_music::library(&app).unwrap().is_empty());
 }
 
@@ -223,19 +255,32 @@ async fn importing_a_folder_includes_nested_audio_and_preserves_sidecars() {
     std::fs::write(empty.join("README.txt"), b"ignore").unwrap();
 
     let folder = input.path().to_str().unwrap().to_owned();
-    let added = local_music::add(&app, vec![folder.clone(), mp3.to_str().unwrap().to_owned()])
-        .unwrap();
+    let added =
+        local_music::add(&app, vec![folder.clone(), mp3.to_str().unwrap().to_owned()]).unwrap();
     assert_eq!(added.len(), 2);
     let local = std::path::PathBuf::from(app.settings_snapshot().music_dir).join("Local");
-    assert_eq!(std::fs::read(local.join("第一首/第一首.mp3")).unwrap(), b"mp3");
+    assert_eq!(
+        std::fs::read(local.join("第一首/第一首.mp3")).unwrap(),
+        b"mp3"
+    );
     let imported = local.join("第二首/第二首.flac");
     assert_eq!(std::fs::read(&imported).unwrap(), b"flac");
-    assert_eq!(std::fs::read(imported.with_extension("lrc")).unwrap(), b"lyrics");
-    assert_eq!(std::fs::read(imported.with_extension("png")).unwrap(), b"cover");
+    assert_eq!(
+        std::fs::read(imported.with_extension("lrc")).unwrap(),
+        b"lyrics"
+    );
+    assert_eq!(
+        std::fs::read(imported.with_extension("png")).unwrap(),
+        b"cover"
+    );
     assert!(mp3.is_file() && flac.is_file() && flac.with_extension("lrc").is_file());
     local_music::add(&app, vec![folder]).unwrap();
     assert_eq!(local_music::library(&app).unwrap().len(), 2);
-    assert!(local_music::add(&app, vec![empty.to_str().unwrap().to_owned()]).unwrap().is_empty());
+    assert!(
+        local_music::add(&app, vec![empty.to_str().unwrap().to_owned()])
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -262,13 +307,17 @@ async fn fixed_local_favorites_keep_local_links_and_cloud_references() {
 
     local_music::set_favorite(&app, &local, true).unwrap();
     local_music::set_favorite(&app, &cloud, true).unwrap();
-    let favorites = local_music::set_favorite(&app, &cloud, true).unwrap().remove(0);
+    let favorites = local_music::set_favorite(&app, &cloud, true)
+        .unwrap()
+        .remove(0);
     assert_eq!(favorites.tracks.len(), 2);
     assert_eq!(favorites.cloud_tracks[0].id, cloud.id);
     assert_eq!(local_music::library(&app).unwrap().len(), 1);
 
     local_music::set_favorite(&app, &local, false).unwrap();
-    let favorites = local_music::set_favorite(&app, &cloud, false).unwrap().remove(0);
+    let favorites = local_music::set_favorite(&app, &cloud, false)
+        .unwrap()
+        .remove(0);
     assert!(favorites.tracks.is_empty());
     assert!(favorites.cloud_tracks.is_empty());
     assert_eq!(local_music::library(&app).unwrap().len(), 1);
@@ -280,7 +329,9 @@ async fn legacy_music_and_folder_links_are_migrated_once() {
     let audio = app.config_dir().join("老歌曲.wav");
     std::fs::write(&audio, b"legacy").unwrap();
     let id = audio.canonicalize().unwrap().to_string_lossy().into_owned();
-    app.storage.add_local_music(&[id.clone()]).unwrap();
+    app.storage
+        .add_local_music(std::slice::from_ref(&id))
+        .unwrap();
     let legacy = local_music::Folder {
         id: "old-folder".into(),
         name: "通勤".into(),
@@ -311,13 +362,25 @@ async fn clearing_playback_cache_only_removes_managed_files() {
     }
 
     assert!(dispatch::dispatch(
-        &app, "playback_cache_clear", json!({"cacheDir": "old-directory"}), None, None,
-    ).await.is_err());
+        &app,
+        "playback_cache_clear",
+        json!({"cacheDir": "old-directory"}),
+        None,
+        None,
+    )
+    .await
+    .is_err());
     assert!(cached.is_file());
 
-    dispatch::dispatch(&app, "playback_cache_clear", json!({"cacheDir": settings.cache_dir}), None, None)
-        .await
-        .unwrap();
+    dispatch::dispatch(
+        &app,
+        "playback_cache_clear",
+        json!({"cacheDir": settings.cache_dir}),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     assert!(!cached.exists());
     assert!(unrelated.is_file());
@@ -381,7 +444,10 @@ async fn settings_and_quality_are_shared() {
     let v = dispatch::dispatch(&st, "settings_get", json!({}), None, None)
         .await
         .unwrap();
-    assert!(v["download_dir"].as_str().unwrap().ends_with("dl"), "默认下载目录应来自调用方: {v}");
+    assert!(
+        v["download_dir"].as_str().unwrap().ends_with("dl"),
+        "默认下载目录应来自调用方: {v}"
+    );
 
     let caps = dispatch::dispatch(&st, "quality_capabilities", json!({}), None, None)
         .await
@@ -421,7 +487,10 @@ async fn bad_args_and_unknown_cmd_are_reported() {
     let err = dispatch::dispatch(&st, "download_start", json!({ "track": null }), None, None)
         .await
         .unwrap_err();
-    assert!(err.contains("参数错误") || err.contains("缺少进度回调"), "{err}");
+    assert!(
+        err.contains("参数错误") || err.contains("缺少进度回调"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -473,4 +542,3 @@ async fn favorite_check_recognises_same_song_under_liked_copy() {
     .unwrap();
     assert_eq!(no, json!(false));
 }
-

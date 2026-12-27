@@ -63,6 +63,13 @@ jobs:
       - name: 公共库测试
         run: cd desktop && pnpm -F @tinymusic/shared test
 
+      - name: 前端类型检查
+        working-directory: desktop
+        run: |
+          pnpm exec tsc --noEmit
+          pnpm exec tsc --noEmit -p packages/shared
+          pnpm exec svelte-check --tsconfig ./tsconfig.json
+
       - name: Rust 测试（workspace）
         run: cd desktop && cargo test --workspace
 

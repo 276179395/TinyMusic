@@ -221,7 +221,25 @@ pub struct Track {
     pub has_advanced: bool,
 }
 
+pub fn signed_cover(url: Option<&str>) -> bool {
+    url.is_some_and(|url| {
+        let lower = url.to_ascii_lowercase();
+        lower.contains("x-amz-credential=") || lower.contains("x-amz-signature=")
+    })
+}
+
 impl Track {
+    /// 预签名链接只在内存中供当前界面使用，保存时去掉临时授权。
+    pub fn for_storage(&self) -> std::borrow::Cow<'_, Self> {
+        if signed_cover(self.cover.as_deref()) {
+            let mut track = self.clone();
+            track.cover = None;
+            std::borrow::Cow::Owned(track)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
     pub fn key(&self) -> String {
         format!("{}:{}", self.provider, self.id)
     }

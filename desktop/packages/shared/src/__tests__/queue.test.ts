@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  renameQueueTracks,
+  trackForStorage,
   nextIndexManual,
   nextIndexOnEnded,
   prevIndexManual,
@@ -106,5 +108,27 @@ describe('queueInsertAfterCurrent', () => {
     const r = queueInsertAfterCurrent(['a', 'b', 'c'], 2, 'a', same);
     expect(r.queue).toEqual(['b', 'c', 'a']);
     expect(r.index).toBe(1);
+  });
+});
+
+describe('网盘播放记录', () => {
+  it('移除落盘签名，同时保留内存中正在显示的封面', () => {
+    const track = { id: 'a', cover: 'https://example.test/art?X-Amz-Credential=demo' };
+    expect(trackForStorage(track)).toEqual({ id: 'a', cover: null });
+    expect(track.cover).toContain('demo');
+    expect(trackForStorage({ cover: 'local.png' }).cover).toBe('local.png');
+  });
+
+  it('S3 部分成功和 WebDAV 目录移动只更新对应曲目', () => {
+    const tracks = ['s3', 's3', 'webdav', 'webdav'].map((provider, i) => ({
+      provider, id: ['旧/a.mp3', '旧/b.mp3', '旧/a.mp3', '旧版/b.mp3'][i], cover: 'cover'
+    }));
+    renameQueueTracks([...tracks, tracks[0]], {
+      provider: 's3', moves: [['旧/a.mp3', '新/a.mp3']], name: '新', error: '403'
+    });
+    expect(tracks.map(t => t.id)).toEqual(['新/a.mp3', '旧/b.mp3', '旧/a.mp3', '旧版/b.mp3']);
+    renameQueueTracks(tracks, { provider: 'webdav', moves: [['旧/', '新/']], name: '新', error: null });
+    expect(tracks.map(t => t.id)).toEqual(['新/a.mp3', '旧/b.mp3', '新/a.mp3', '旧版/b.mp3']);
+    expect(tracks.map(t => t.cover)).toEqual([null, 'cover', null, 'cover']);
   });
 });

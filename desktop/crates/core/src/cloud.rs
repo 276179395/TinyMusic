@@ -5,6 +5,31 @@ use crate::quality::{audio_offset, mime_for_codec, AUDIO_HEADER_BYTES};
 use crate::s3::S3;
 use crate::webdav::WebDav;
 
+/// 仅用于未请求 Range 的整对象读取，避免将残片或登录页发布为原文件。
+pub(crate) fn complete_object(response: reqwest::Response) -> Result<reqwest::Response> {
+    use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE};
+    if response.status() != reqwest::StatusCode::OK
+        || response.headers().contains_key(CONTENT_RANGE)
+    {
+        return Err(crate::Error::Http(format!(
+            "网盘未返回完整对象（HTTP {}）",
+            response.status()
+        )));
+    }
+    if response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+    {
+        return Err(crate::Error::Http(
+            "网盘返回了网页，请检查服务地址和登录状态".into(),
+        ));
+    }
+    Ok(response)
+}
+
 #[derive(Clone)]
 pub enum CloudLibrary {
     S3(S3),

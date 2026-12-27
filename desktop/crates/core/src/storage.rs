@@ -53,6 +53,13 @@ pub struct FailedDownload {
     pub created_at: i64,
 }
 
+impl FailedDownload {
+    /// 同一下载目标和曲目共用一条重试记录，改名后仍沿用相同的键格式。
+    pub fn key(target: &str, provider: &str, id: &str) -> String {
+        format!("{target}:{provider}:{id}")
+    }
+}
+
 /// 本地歌曲索引：`relative_path` 相对音乐库根目录，复制/移动音乐库后仍然有效。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalTrackRow {
@@ -128,17 +135,43 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) {
 }
 
 /// 一次性数据迁移。用 `PRAGMA user_version` 防止每次启动都改用户数据。
-fn migrate(conn: &Connection) {
+fn migrate(conn: &Connection) -> Result<()> {
     let v: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap_or(0);
     if v < 1 {
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE downloads SET quality='standard' WHERE quality='high'",
             [],
-        );
-        let _ = conn.pragma_update(None, "user_version", 1);
+        )?;
+        conn.pragma_update(None, "user_version", 1)?;
     }
+    if v < 2 {
+        let tx = conn.unchecked_transaction()?;
+        for table in ["tracks", "saved_playlists"] {
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET cover=NULL WHERE
+                cover LIKE '%X-Amz-Credential=%' OR cover LIKE '%X-Amz-Signature=%'"
+                ),
+                [],
+            )?;
+        }
+        for (table, field) in [("downloads", "track_json"), ("download_failures", "track")] {
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET {field}=json_set({field}, '$.cover', NULL)
+                WHERE json_valid({field}) AND (
+                    json_extract({field}, '$.cover') LIKE '%X-Amz-Credential=%' OR
+                    json_extract({field}, '$.cover') LIKE '%X-Amz-Signature=%')"
+                ),
+                [],
+            )?;
+        }
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 fn now_ts() -> i64 {
@@ -153,7 +186,10 @@ impl Storage {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         for path in paths {
-            tx.execute("INSERT OR IGNORE INTO local_music (path) VALUES (?1)", [path])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO local_music (path) VALUES (?1)",
+                [path],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -253,40 +289,14 @@ impl Storage {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
-        conn.execute_batch(SCHEMA)?;
-        ensure_column(
-            &conn,
-            "s3_playlists",
-            "sort_order",
-            "ALTER TABLE s3_playlists ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
-        );
-        ensure_column(
-            &conn,
-            "tracks",
-            "qualities",
-            "ALTER TABLE tracks ADD COLUMN qualities TEXT",
-        );
-        ensure_column(
-            &conn,
-            "tracks",
-            "has_advanced",
-            "ALTER TABLE tracks ADD COLUMN has_advanced INTEGER NOT NULL DEFAULT 0",
-        );
-        ensure_column(
-            &conn,
-            "downloads",
-            "track_json",
-            "ALTER TABLE downloads ADD COLUMN track_json TEXT",
-        );
-        migrate(&conn);
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        Self::initialize(Connection::open(path)?)
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
+        Self::initialize(Connection::open_in_memory()?)
+    }
+
+    fn initialize(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
         ensure_column(
             &conn,
@@ -312,13 +322,14 @@ impl Storage {
             "track_json",
             "ALTER TABLE downloads ADD COLUMN track_json TEXT",
         );
-        migrate(&conn);
+        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
     pub fn upsert_track(&self, t: &Track) -> Result<()> {
+        let t = t.for_storage();
         let qualities =
             serde_json::to_string(&t.available_qualities).unwrap_or_else(|_| "[]".into());
         let conn = self.conn.lock().unwrap();
@@ -432,7 +443,7 @@ impl Storage {
     ) -> Result<()> {
         self.upsert_track(t)?;
         // 完整曲目留一份：网盘上传后如果资源缺了，还能按 key 找回原平台信息补齐
-        let track_json = serde_json::to_string(t).unwrap_or_default();
+        let track_json = serde_json::to_string(&t.for_storage()).unwrap_or_default();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO downloads
@@ -500,7 +511,38 @@ impl Storage {
 
     pub fn update_download_path(&self, task_id: &str, path: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE downloads SET path = ?1 WHERE task_id = ?2", params![path, task_id])?;
+        conn.execute(
+            "UPDATE downloads SET path = ?1 WHERE task_id = ?2",
+            params![path, task_id],
+        )?;
+        Ok(())
+    }
+
+    /// 同步成功移动的对象或目录。仅更改远端标识，实际下载文件仍留在原地。
+    pub fn rekey_downloads(&self, provider: &str, from: &str, to: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let directory = from.ends_with('/');
+        // SQLite 使用字符数计算 substr，避免中文路径按字节截断或将 %、_ 解释为通配符。
+        tx.execute(
+            "UPDATE downloads SET id=?3 || substr(id,length(?2)+1),
+             track_json=CASE WHEN json_valid(track_json)
+                THEN json_set(track_json,'$.id',?3 || substr(id,length(?2)+1),'$.cover',NULL)
+                ELSE track_json END
+             WHERE provider=?1 AND path NOT LIKE 's3://%' AND
+                (id=?2 OR (?4 AND substr(id,1,length(?2))=?2))",
+            params![provider, from, to, directory],
+        )?;
+        // 与 upsert_download_failure 一致，同一目标只保留当前移动过来的重试记录。
+        tx.execute(
+            "UPDATE OR REPLACE download_failures SET
+                id=?5 || substr(json_extract(track,'$.id'),length(?2)+1),
+                track=json_set(track,'$.id',?3 || substr(json_extract(track,'$.id'),length(?2)+1),'$.cover',NULL)
+             WHERE target='local' AND json_valid(track) AND json_extract(track,'$.provider')=?1
+                AND (json_extract(track,'$.id')=?2 OR (?4 AND substr(json_extract(track,'$.id'),1,length(?2))=?2))",
+            params![provider, from, to, directory, FailedDownload::key("local", provider, to)],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -515,7 +557,7 @@ impl Storage {
 
     /// 写入/更新一条失败记录（同一首歌 + 同一目标复用 `id`）
     pub fn upsert_download_failure(&self, f: &FailedDownload) -> Result<()> {
-        let track = serde_json::to_string(&f.track).unwrap_or_default();
+        let track = serde_json::to_string(&f.track.for_storage()).unwrap_or_default();
         let parts = serde_json::to_string(&f.parts).unwrap_or_default();
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -693,7 +735,9 @@ impl Storage {
                 p.provider,
                 p.id,
                 p.name,
-                p.cover,
+                p.cover
+                    .as_deref()
+                    .filter(|url| !crate::model::signed_cover(Some(url))),
                 p.track_count as i64,
                 p.creator,
                 now_ts()
@@ -808,6 +852,117 @@ mod tests {
                 crate::model::Quality::Lossless,
             ],
             has_advanced: true,
+        }
+    }
+
+    #[test]
+    fn signed_links_removed_from_new_and_existing_storage() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut track = sample();
+        track.provider = "s3".into();
+        track.cover = Some("https://example.test/art?X-Amz-Credential=test".into());
+        storage.add_favorite(&track).unwrap();
+        storage
+            .insert_download(
+                "one",
+                &track,
+                Quality::Standard,
+                "s3://test/item",
+                1,
+                "done",
+            )
+            .unwrap();
+        storage
+            .upsert_download_failure(&FailedDownload {
+                id: "failed".into(),
+                track: track.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        let check = || {
+            assert!(storage.list_favorites().unwrap()[0].cover.is_none());
+            assert!(storage.list_s3_sources().unwrap()[0].1.cover.is_none());
+            assert!(storage.list_download_failures().unwrap()[0]
+                .track
+                .cover
+                .is_none());
+        };
+        check();
+        {
+            let conn = storage.conn.lock().unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            let old = serde_json::to_string(&track).unwrap();
+            conn.execute("UPDATE tracks SET cover=?1", [&track.cover])
+                .unwrap();
+            conn.execute("UPDATE downloads SET track_json=?1", [&old])
+                .unwrap();
+            conn.execute("UPDATE download_failures SET track=?1", [&old])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO downloads (task_id,track_json) VALUES ('bad','invalid')",
+                [],
+            )
+            .unwrap();
+            migrate(&conn).unwrap();
+            migrate(&conn).unwrap();
+        }
+        check();
+    }
+
+    #[test]
+    fn rekey_scopes_downloads_and_retry_records_to_the_moved_directory() {
+        let storage = Storage::open_in_memory().unwrap();
+        // 目标目录之前被删过，同一路径可能残留上一次的失败记录。
+        storage
+            .upsert_download_failure(&FailedDownload {
+                id: "local:webdav:库/新/a.mp3".into(),
+                target: "local".into(),
+                location: "stale".into(),
+                track: Track {
+                    provider: "webdav".into(),
+                    id: "库/新/a.mp3".into(),
+                    ..sample()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        for (task, provider, id) in [
+            ("one", "webdav", "库/%_旧/a.mp3"),
+            ("two", "webdav", "库/%_旧版/a.mp3"),
+            ("three", "s3", "库/%_旧/a.mp3"),
+        ] {
+            let track = Track {
+                provider: provider.into(),
+                id: id.into(),
+                ..sample()
+            };
+            storage
+                .insert_download(task, &track, Quality::Standard, task, 1, "done")
+                .unwrap();
+            storage
+                .upsert_download_failure(&FailedDownload {
+                    id: format!("local:{provider}:{id}"),
+                    target: "local".into(),
+                    track,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        storage
+            .rekey_downloads("webdav", "库/%_旧/", "库/新/")
+            .unwrap();
+        let rows = storage.list_download_failures().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.location != "stale"));
+        for (provider, id) in [
+            ("webdav", "库/新/a.mp3"),
+            ("webdav", "库/%_旧版/a.mp3"),
+            ("s3", "库/%_旧/a.mp3"),
+        ] {
+            assert!(storage.find_local_download(provider, id).unwrap().is_some());
+            assert!(rows
+                .iter()
+                .any(|r| r.id == format!("local:{provider}:{id}") && r.track.id == id));
         }
     }
 

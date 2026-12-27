@@ -6,8 +6,8 @@ pub enum Error {
     #[error("网络请求失败: {0}")]
     Http(String),
 
-    #[error("S3 上传失败（HTTP 413）：请求体超过服务器上限。请调大反代 client_max_body_size（S3 非末片最小 5 MiB）。{0}")]
-    PayloadTooLarge(String),
+    #[error("S3 上传失败（HTTP 413）：请求体超过服务器上限。请调大反代 client_max_body_size（S3 非末片最小 5 MiB）。{message}")]
+    PayloadTooLarge { rejected: usize, message: String },
 
     #[error("服务端限流，稍后重试")]
     RateLimited,

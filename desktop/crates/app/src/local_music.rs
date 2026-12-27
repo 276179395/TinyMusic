@@ -346,7 +346,7 @@ fn copy_song(
     let song = dir.file_name().unwrap().to_str().unwrap();
     let filename = format!("{song}.{ext}");
     let result = (|| {
-        for ext in ["lrc", "jpg", "jpeg", "png", "webp"] {
+        for ext in tinymusic_core::library::sidecar_extensions() {
             let sidecar = source.with_extension(ext);
             if real_file(&sidecar) {
                 std::fs::copy(sidecar, dir.join(format!("{song}.{ext}")))?;
@@ -359,7 +359,7 @@ fn copy_song(
         Ok::<(), std::io::Error>(())
     })();
     if let Err(error) = result {
-        for ext in ["lrc", "jpg", "jpeg", "png", "webp"] {
+        for ext in tinymusic_core::library::sidecar_extensions() {
             let _ = std::fs::remove_file(dir.join(format!("{song}.{ext}")));
         }
         let _ = std::fs::remove_dir(&dir);
@@ -545,7 +545,8 @@ pub fn folders(state: &AppState) -> Result<Vec<Folder>, String> {
         let mut tracks = Vec::new();
         let mut cloud_tracks = Vec::new();
         for entry in children(&dir)? {
-            if name == FAVORITES && real_file(&entry)
+            if name == FAVORITES
+                && real_file(&entry)
                 && entry.extension().is_some_and(|ext| ext == "json")
             {
                 if let Some(track) = std::fs::read(&entry)
@@ -704,10 +705,49 @@ fn favorite_path(folder: &Path, provider: &str, id: &str) -> PathBuf {
 }
 
 fn write_cloud_favorite(folder: &Path, track: &Track) -> Result<(), String> {
-    let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(io_error)?;
-    serde_json::to_writer(&mut temp, track).map_err(|err| err.to_string())?;
-    temp.persist(favorite_path(folder, &track.provider, &track.id))
-        .map_err(|err| io_error(err.error))?;
+    write_reference(
+        &favorite_path(folder, &track.provider, &track.id),
+        &track.for_storage(),
+    )
+}
+
+fn write_reference(file: &Path, value: &impl Serialize) -> Result<(), String> {
+    let mut temp =
+        tempfile::NamedTempFile::new_in(file.parent().ok_or("收藏路径无效")?).map_err(io_error)?;
+    serde_json::to_writer(&mut temp, value).map_err(|err| err.to_string())?;
+    temp.persist(file).map_err(|err| io_error(err.error))?;
+    Ok(())
+}
+
+/// 只迁移由本应用按 provider 和 id 命名的引用，保留旧版本的其他字段。
+pub(super) fn clean_signed_covers(root: &Path) -> Result<(), String> {
+    let folder = root.join(FAVORITES);
+    if !real_dir(&folder) {
+        return Ok(());
+    }
+    for file in children(&folder)? {
+        if !real_file(&file)
+            || !file.extension().is_some_and(|ext| ext == "json")
+            || !file.file_stem().is_some_and(|s| s.len() == 64)
+        {
+            continue;
+        }
+        let Ok(mut value) =
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).map_err(io_error)?)
+        else {
+            continue;
+        };
+        let (Some(provider), Some(id)) = (value["provider"].as_str(), value["id"].as_str()) else {
+            continue;
+        };
+        if is_cloud_provider(provider)
+            && file == favorite_path(&folder, provider, id)
+            && signed_cover(value["cover"].as_str())
+        {
+            value["cover"] = serde_json::Value::Null;
+            write_reference(&file, &value)?;
+        }
+    }
     Ok(())
 }
 
@@ -756,7 +796,11 @@ pub(super) fn rekey_favorites(
     Ok(())
 }
 
-pub fn set_favorite(state: &AppState, track: &Track, included: bool) -> Result<Vec<Folder>, String> {
+pub fn set_favorite(
+    state: &AppState,
+    track: &Track,
+    included: bool,
+) -> Result<Vec<Folder>, String> {
     let _guard = state.music_lock.lock().unwrap();
     let root = root(state);
     ensure_root(&root)?;
@@ -824,6 +868,7 @@ pub fn copy_library(state: &AppState, destination: &Path) -> Result<String, Stri
         }
     }
     ensure_root(stage.path())?;
+    clean_signed_covers(stage.path())?;
     std::fs::remove_dir(&destination).map_err(io_error)?;
     if let Err(error) = std::fs::rename(stage.path(), &destination) {
         let _ = std::fs::create_dir(&destination);
@@ -861,6 +906,7 @@ pub fn migrate(
     let _guard = state.music_lock.lock().unwrap();
     let root = root(state);
     let local = ensure_root(&root)?;
+    clean_signed_covers(&root)?;
     let marker = if development {
         "music-directory-v1-dev"
     } else {

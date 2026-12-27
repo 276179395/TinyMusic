@@ -139,6 +139,10 @@ fn collapse_ws(s: &str) -> String {
 /// 同一句可以挂多个时间戳（`[00:12.00][01:20.00]副歌`），
 /// 网易云返回的歌词就是这样；`[ti:]`/`[ar:]` 这类元信息标签会被跳过。
 pub fn parse_lrc(text: &str) -> Vec<crate::model::LyricLine> {
+    parse_lrc_lines(text, false)
+}
+
+pub(crate) fn parse_lrc_lines(text: &str, keep_empty: bool) -> Vec<crate::model::LyricLine> {
     let mut out = Vec::new();
     for raw in text.lines() {
         let mut rest = raw.trim();
@@ -163,7 +167,7 @@ pub fn parse_lrc(text: &str) -> Vec<crate::model::LyricLine> {
             continue;
         }
         let line = rest.trim();
-        if line.is_empty() {
+        if !keep_empty && line.is_empty() {
             continue;
         }
         for ms in stamps {

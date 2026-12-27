@@ -154,7 +154,9 @@ pub fn prepare_directory(app: &tauri::AppHandle) -> Result<(), String> {
         if dest.exists() {
             continue;
         }
-        let Ok(bytes) = pack_bytes(&path) else { continue };
+        let Ok(bytes) = pack_bytes(&path) else {
+            continue;
+        };
         let mut temp = tempfile::NamedTempFile::new_in(&target).map_err(|e| e.to_string())?;
         temp.write_all(&bytes).map_err(|e| e.to_string())?;
         match temp.persist_noclobber(dest) {

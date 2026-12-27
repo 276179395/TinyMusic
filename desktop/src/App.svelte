@@ -607,7 +607,7 @@
       persistPlayback(true);
     }}
     onerror={(e) => {
-      const a = e.currentTarget;
+      const a = e.currentTarget as HTMLAudioElement;
       if (!activeAudio(a) || !a.error || recoverSource()) return;
       const what = player.current?.provider === 'local'
         ? t('本地文件可能已移动或格式不受支持')

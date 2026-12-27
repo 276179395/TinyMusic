@@ -23,6 +23,7 @@ struct Proxy {
     puts: Vec<usize>,
     aborts: usize,
     deny: bool,
+    reject_tail: bool,
     fail_merge: bool,
     active: bool,
     bytes: Vec<u8>,
@@ -46,7 +47,7 @@ async fn handle(
             if p.deny {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            if body.len() > p.limit {
+            if body.len() > p.limit || (p.reject_tail && body.len() == MIB) {
                 return StatusCode::PAYLOAD_TOO_LARGE.into_response();
             }
             assert_eq!(p.active, query.contains_key("partNumber"));
@@ -167,4 +168,19 @@ async fn small_single_put_falls_back_directly_to_five_mib() {
     assert_eq!(p.puts, [7 * MIB, 5 * MIB, 2 * MIB]);
     assert!(p.bytes == audio);
     assert_eq!(p.aborts, 0);
+}
+
+#[tokio::test]
+async fn rejected_tail_never_restarts_with_larger_parts() {
+    let (s3, proxy) = setup(16).await;
+    proxy.lock().unwrap().reject_tail = true;
+    let err = s3
+        .put_object("tail.mp3", vec![0; 17 * MIB], "audio/mpeg")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("413"));
+    let p = proxy.lock().unwrap();
+    assert_eq!(p.puts, [17 * MIB, 16 * MIB, MIB]);
+    assert_eq!(p.aborts, 1);
+    assert!(!p.active);
 }

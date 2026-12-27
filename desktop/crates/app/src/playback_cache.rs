@@ -209,6 +209,57 @@ async fn fill(
     Ok(())
 }
 
+/// 缓存文件名是连接和对象路径的摘要。WebDAV MOVE 只报告目录，需从新目录还原对象名。
+pub(crate) async fn rekey(
+    state: &AppState,
+    settings: &Settings,
+    client: &tinymusic_core::cloud::CloudLibrary,
+    moves: &[(String, String)],
+) -> Result<(), String> {
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let dir = directory(settings);
+    if !checked_directory(&dir).map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    for (from, to) in moves {
+        if from.ends_with('/') {
+            for key in client.list_keys_all(to).await.map_err(|e| e.to_string())? {
+                if let Some(suffix) = key.strip_prefix(to).filter(|_| is_audio_key(&key)) {
+                    files.push((format!("{from}{suffix}"), key));
+                }
+            }
+        } else {
+            files.push((from.clone(), to.clone()));
+        }
+    }
+    let _worker = state.playback_cache.worker.lock().await;
+    if !checked_directory(&dir).map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    for (from, to) in files {
+        let (Some(source), Some(target)) = (
+            path(settings, client.provider(), &from),
+            path(settings, client.provider(), &to),
+        ) else {
+            continue;
+        };
+        if !regular_file(&source) || source == target {
+            continue;
+        }
+        for ext in tinymusic_core::library::sidecar_extensions() {
+            let sidecar = source.with_extension(ext);
+            if regular_file(&sidecar) {
+                std::fs::rename(sidecar, target.with_extension(ext)).map_err(|e| e.to_string())?;
+            }
+        }
+        std::fs::rename(source, target).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn clear(state: &AppState, expected_dir: Option<&str>) -> Result<(), String> {
     let settings = state.settings_snapshot();
     if expected_dir.is_some_and(|dir| dir != settings.cache_dir) {
@@ -269,8 +320,12 @@ mod tests {
     async fn playback_cache_stays_outside_music_library() {
         let dir = tempfile::tempdir().unwrap();
         let app = AppState::new(
-            dir.path().join("config"), dir.path().join("Music"), std::sync::Arc::new(crate::NoopHost),
-        ).await.unwrap();
+            dir.path().join("config"),
+            dir.path().join("Music"),
+            std::sync::Arc::new(crate::NoopHost),
+        )
+        .await
+        .unwrap();
         let settings = app.settings_snapshot();
         let track = Track {
             provider: "webdav".into(),
@@ -285,9 +340,16 @@ mod tests {
 
         let download = crate::local_music::reserve_download(&app, &track, "wav").unwrap();
         std::fs::write(&download, b"downloaded audio").unwrap();
-        app.storage.insert_download(
-            "download", &track, crate::Quality::Lossless, download.to_str().unwrap(), 16, "done",
-        ).unwrap();
+        app.storage
+            .insert_download(
+                "download",
+                &track,
+                crate::Quality::Lossless,
+                download.to_str().unwrap(),
+                16,
+                "done",
+            )
+            .unwrap();
         crate::local_music::remember_download(&app, &download).unwrap();
         let items = serde_json::to_value(crate::local_music::library(&app).unwrap()).unwrap();
         assert_eq!(items.as_array().unwrap().len(), 1);

@@ -4,6 +4,35 @@
 //! 随机不重复当前这首、列表循环到底回开头、单曲循环由调用方自己重开、
 //! 手动「下一首」永远有下一首（和自动结束不同）。
 
+/** S3 临时签名只用于展示。恢复旧记录和写新队列都通过此函数。 */
+export function trackForStorage<T extends { cover?: string | null }>(track: T): T {
+  return track.cover && /x-amz-(credential|signature)=/i.test(track.cover)
+    ? { ...track, cover: null }
+    : track;
+}
+
+/** WebDAV 移动整个目录，S3 只更新已成功移动的对象。 */
+export function renameQueueTracks(
+  tracks: Iterable<{ provider: string; id: string; cover?: string | null } | null>,
+  { provider, moves }: import('../types').PlaylistRename
+): boolean {
+  if (!moves.length) return false;
+  const objects = new Map(moves);
+  const [from, to] = moves[0];
+  let changed = false;
+  for (const track of tracks) {
+    if (!track || track.provider !== provider) continue;
+    const next = provider === 'webdav' && track.id.startsWith(from)
+      ? to + track.id.slice(from.length)
+      : objects.get(track.id);
+    if (!next) continue;
+    track.id = next;
+    track.cover = null;
+    changed = true;
+  }
+  return changed;
+}
+
 export type RepeatMode = 'off' | 'all' | 'one';
 
 export interface NavState {

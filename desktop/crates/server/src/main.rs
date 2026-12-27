@@ -5,14 +5,20 @@
 use std::path::PathBuf;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
 }
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let config_dir = PathBuf::from(arg(&args, "--config-dir").unwrap_or_else(|| "/tmp/tinymusic-dev".into()));
-    let download_dir = PathBuf::from(arg(&args, "--download-dir").unwrap_or_else(|| "/tmp/tinymusic-dev/downloads".into()));
+    let config_dir =
+        PathBuf::from(arg(&args, "--config-dir").unwrap_or_else(|| "/tmp/tinymusic-dev".into()));
+    let download_dir = PathBuf::from(
+        arg(&args, "--download-dir").unwrap_or_else(|| "/tmp/tinymusic-dev/downloads".into()),
+    );
     let bind = arg(&args, "--bind").unwrap_or_else(|| "127.0.0.1:0".into());
     let token = tinymusic_server::random_token();
 

@@ -110,36 +110,6 @@
       ]),
       { sep: true },
       { label: t('歌曲详情'), icon: icons.disc, run: () => go({ name: 'track', track }) },
-      ...(track.album_id
-        ? [
-            {
-              label: t('打开专辑'),
-              icon: icons.disc,
-              run: () =>
-                go({
-                  name: 'album',
-                  provider: track.provider,
-                  albumId: track.album_id,
-                  title: track.album,
-                }),
-            },
-          ]
-        : []),
-      ...(track.artist_id
-        ? [
-            {
-              label: t('打开歌手'),
-              icon: icons.account,
-              run: () =>
-                go({
-                  name: 'artist',
-                  provider: track.provider,
-                  artistId: track.artist_id,
-                  title: track.artist,
-                }),
-            },
-          ]
-        : []),
     ]);
   }
 
